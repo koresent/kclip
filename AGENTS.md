@@ -7,7 +7,7 @@ Practical reference for AI coding agents working on `kclip`.
 Detailed architectural specs and design documents live in `docs/`:
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Multi-crate structure, dependency graph, subsystem breakdown.
-- [docs/UI_DESIGN.md](docs/UI_DESIGN.md): GPUI components, card sizing, layout dimensions, theme tokens.
+- [docs/UI_DESIGN.md](docs/UI_DESIGN.md): GTK4 layer-shell components, card sizing, layout dimensions, Gruvbox Dark theme tokens.
 - [docs/DATA_MODEL.md](docs/DATA_MODEL.md): SQLite schema, FTS5 triggers, blob storage layout, MIME classification.
 - [docs/DECISIONS.md](docs/DECISIONS.md): Architectural decisions (capture debouncing, headless `mpv` IPC, floating windowing).
 - [docs/CONFIGURATION.md](docs/CONFIGURATION.md): YAML configuration format, schema validation, defaults.
@@ -26,7 +26,7 @@ crates/
 ├── ipc/            # UNIX domain socket server/client protocol
 ├── processors/     # Thumbnail generation, syntax highlighting, URL cleaner
 ├── storage/        # SQLite connection pool, FTS5 search, disk blob store
-└── ui/             # GPUI desktop interface and card renderers
+└── ui/             # GTK4 layer-shell desktop interface and card renderers
 ```
 
 ## 3. Development Commands
@@ -52,6 +52,6 @@ kclip hide
 ## 4. Key Implementation Rules
 
 - **No Panics in Daemon Paths**: Never call `.unwrap()` or `.expect()` on clipboard pipe I/O or IPC socket streams; propagate errors with `?`.
-- **Pure GPUI Thread**: Never execute blocking I/O, database writes, or system commands (`mpv`, `ffmpeg`) inside GPUI `render()` methods. Dispatch via `cx.spawn()` or background threads.
-- **Text Bounds in UI**: GPUI does not automatically clip long text inside cards without explicit truncation or container bounds. Always bound text strings before rendering.
+- **Pure GTK4 Main Thread**: Never execute blocking I/O, slow network requests, or heavy synchronous decoding inside GTK4 UI callbacks. Cache SVG and thumbnail `gdk::Texture` assets in memory and debounce search queries.
+- **Text Bounds in UI**: Always bound text strings (`max_width_chars`, `ellipsize`, line limits) and wrap `Picture` widgets in fixed-size containers so cards remain strictly 200x200.
 - **Transactions**: Wrap multi-step database mutations (item insertion, representations, FTS updates) in explicit SQLite transactions.

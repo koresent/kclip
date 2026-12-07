@@ -4,17 +4,19 @@
 
 # kclip
 
-A minimal, keyboard-first Wayland clipboard manager written in Rust, built with GPUI.
+A minimal, keyboard-first Wayland clipboard manager written in Rust, built with GTK4 and `gtk4-layer-shell`.
 
 ![kclip preview](assets/screenshot.png)
 
 ## Overview
 
-`kclip` runs as a lightweight background daemon monitoring Wayland clipboard selections via `ext-data-control-v1` (with fallback to `zwlr-data-control-v1`). When summoned with a global hotkey, it presents an instant, translucent horizontal card carousel floating above the desktop.
+`kclip` runs as a unified resident daemon monitoring Wayland clipboard selections via `ext-data-control-v1` (with fallback to `zwlr-data-control-v1`). When summoned with a global hotkey, it presents a pre-warmed horizontal card carousel on a native `zwlr_layer_shell_v1` surface.
 
 ## Key Features
 
-- **Subsystem Isolation**: Pure Wayland data-control capture daemon decoupled from the GPUI rendering thread.
+- **Resident Daemon + Layer-Shell UI**: Wayland data-control capture and UNIX socket IPC run on background threads while a pre-warmed GTK4 `gtk4-layer-shell` window toggles instantaneously.
+- **Gruvbox Dark Theme & Animations**: Solid Gruvbox Dark palette, 120Hz smooth carousel scrolling, sliding category pill indicator, and `cursor-glide` smear caret animation.
+- **Layout-Independent Hotkeys**: Navigation and action hotkeys bind to physical XKB/evdev keycodes so they work identically across English, Russian, and other layouts.
 - **9 Specialized Content Types**: Tailored card renderers for Text, Code, Links, Images, Audio, Video, Files, Colors, and HTML.
 - **Rich Media & Video Previews**: Headless `mpv` integration with sample frame extraction, real-time waveform scrub, and precision seek (`--hr-seek=always`).
 - **OpenGraph Link Previews**: Asynchronously fetches site titles, favicons, and prominent 90px banner images for copied URLs.
@@ -41,7 +43,7 @@ Press `?` inside kclip to view the built-in interactive cheatsheet.
 
 ## Requirements
 
-- **Linux** with a Wayland compositor supporting `ext-data-control-v1` or `zwlr-data-control-v1` (such as Umbriel, Hyprland, Sway, River, or KDE Wayland).
+- **Linux** with a Wayland compositor supporting `ext-data-control-v1` or `zwlr-data-control-v1` (such as Umbriel, Hyprland, Sway, River, or KDE Wayland) and `gtk4` / `gtk4-layer-shell`.
 - **Runtime tools** (optional, recommended for rich media):
   - `ffmpeg` / `ffprobe`: for video frame extraction and audio metadata probing.
   - `mpv`: for headless audio/video playback and preview scrubbing.

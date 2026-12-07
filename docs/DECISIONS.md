@@ -29,23 +29,23 @@ Implement clipboard monitoring and injection via `ext_data_control_manager_v1` (
 
 ### Consequences
 - Full background monitoring without requiring window focus.
-- Clean separation from GPUI's internal window clipboard.
+- Clean separation from GTK4's internal widget clipboard.
 - Immediate event detection.
 
 ---
 
-## ADR-0003: XDG Toplevel Floating Window with Umbriel Window Rules
+## ADR-0003: GTK4 Layer-Shell Surface for Instant Toggling
 
 ### Context
-kclip requires a centered, floating, translucent window with rounded corners and backdrop blur. While `zwlr_layer_shell_v1` is supported by Umbriel, GPUI 0.2.2 natively creates `xdg_toplevel` surfaces. Forking GPUI to support layer-shell introduces severe maintenance risk.
+kclip requires a centered, keyboard-exclusive overlay that toggles instantaneously without compositor window-creation or swapchain warm-up overhead.
 
 ### Decision
-Use standard GPUI `xdg_toplevel` windows configured with client-side transparency, paired with declarative Umbriel `[[window_rule]]` matching `app_id = "kclip"` for floating mode, centering, and compositor backdrop blur.
+Use `gtk4` with `gtk4-layer-shell` (`Layer::Top`, `namespace = "kclip"`, `KeyboardMode::Exclusive`) inside the resident `kclip daemon` process, toggling visibility via `window.present()` / `window.set_visible(false)`.
 
 ### Consequences
-- Clean, standard GPUI application code with zero framework forks.
-- Leverages Umbriel's built-in dual-kawase blur shader.
-- Window placement and sizing is declaratively managed by the compositor.
+- Instant show/hide without spawning a subprocess or recreating Wayland surfaces.
+- Direct compositor layer-shell placement and exclusive keyboard capture.
+- Compact binary (~5.8 MB release) with native CSS styling and 120Hz frame-clock animations.
 
 ---
 
@@ -55,7 +55,7 @@ Use standard GPUI `xdg_toplevel` windows configured with client-side transparenc
 Umbriel does not implement `org.freedesktop.impl.portal.GlobalShortcuts`. Umbriel global shortcuts trigger commands configured in `config.toml` (e.g. `"Mod+Shift+V" = { action = "spawn kclip toggle" }`). If `kclip` had to start from scratch on every shortcut press, startup latency would be unacceptable.
 
 ### Decision
-Structure kclip as a persistent background daemon that pre-warms the GPUI window, listening on a local UNIX domain socket (`$XDG_RUNTIME_DIR/kclip.sock`). Running `kclip toggle` sends a fast IPC signal to show or hide the pre-warmed window.
+Structure kclip as a unified resident daemon (`kclip daemon`) that pre-warms the GTK4 layer-shell window on the main thread while running Wayland capture and UNIX domain socket IPC (`$XDG_RUNTIME_DIR/kclip.sock`) on background threads. Running `kclip toggle` sends a fast IPC signal to show or hide the pre-warmed window.
 
 ### Consequences
 - Toggle response time is instantaneous (< 15 ms).

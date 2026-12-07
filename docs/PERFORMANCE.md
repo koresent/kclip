@@ -9,7 +9,7 @@ This document outlines the performance requirements, memory budgets, latency con
 | Metric | Target Budget | Rationale |
 |:---|:---|:---|
 | **Memory Footprint (Idle)** | < 35 MB RSS | Native Rust without JVM/Electron runtime |
-| **Memory Footprint (Active UI)**| < 75 MB RSS | Including GPUI GPU textures & cached thumbnails |
+| **Memory Footprint (Active UI)**| < 75 MB RSS | Including GTK4 textures & cached thumbnails |
 | **Window Toggle Latency** | < 15 ms | Pre-warmed window toggled via IPC command |
 | **Clipboard Capture Latency** | < 5 ms (unblocked) | Asynchronous read pipe; writer never stalls |
 | **Database Query Latency** | < 2 ms (indexed) | Indexed queries with SQLite WAL mode |
@@ -21,9 +21,9 @@ This document outlines the performance requirements, memory budgets, latency con
 ## 2. Asynchronous Architecture & Concurrency
 
 ### 2.1 Non-Blocking UI Thread
-- The GPUI main loop runs on the main thread and MUST NOT perform disk I/O, network requests, or synchronous database transactions.
-- Database access occurs via an asynchronous worker channel or thread pool.
-- Items are loaded into UI memory lazily in pages of 30 items.
+- The GTK4 main loop runs on the main thread and MUST NOT perform heavy blocking I/O or uncached image decoding on every keystroke.
+- Thumbnail `gdk::Texture`s (up to 256) and SVG icon textures are cached in memory, and search input is debounced (`60 ms`).
+- Items are loaded in pages of 20 items for instant carousel rebuilds.
 
 ### 2.2 Clipboard Pipe Offloading
 - Wayland `receive(mime_type, fd)` yields a file descriptor.

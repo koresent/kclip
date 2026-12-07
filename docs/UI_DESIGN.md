@@ -1,64 +1,50 @@
-# UI Design & GPUI Specification: kclip
+# UI Design & GTK4 Layer-Shell Specification: kclip
 
-This document outlines the user interface architecture, GPUI element hierarchy, typography, colors, layout components, and interaction mechanics designed for **kclip**.
+This document outlines the user interface architecture, GTK4 widget hierarchy, typography, Gruvbox Dark colors, layout components, and interaction mechanics designed for **kclip**.
 
 ---
 
-## 1. GPUI Windowing & Shell Integration
+## 1. GTK4 Windowing & Layer-Shell Integration
 
 ### 1.1 Window Creation
-kclip uses GPUI's `AppContext::open_window` to create an `xdg_toplevel` surface with client-side transparency:
+kclip runs inside the resident `kclip daemon` process and pre-warms a single `gtk4::ApplicationWindow` configured via `gtk4-layer-shell`:
 ```rust
-let window_options = WindowOptions {
-    window_bounds: Some(WindowBounds::Fixed(Bounds {
-        origin: Point::new(px(0.0), px(0.0)),
-        size: Size::new(px(780.0), px(320.0)),
-    })),
-    titlebar: None, // No server-side titlebar or client-side window buttons
-    window_background: WindowBackgroundAppearance::Transparent,
-    focus: true,
-    show: true,
-    kind: WindowKind::PopUp,
-    is_movable: false,
-    display_id: None,
-};
+window.init_layer_shell();
+window.set_layer(Layer::Top);
+window.set_namespace(Some("kclip"));
+window.set_keyboard_mode(KeyboardMode::Exclusive);
 ```
+Toggling visibility uses `window.present()` and `window.set_visible(false)` without recreating the Wayland surface or process.
 
-### 1.2 Umbriel Window Rule Alignment
-In `~/.config/umbriel/config.toml`, Umbriel anchors and floats the window:
+### 1.2 Umbriel Layer Rule Alignment
+In `~/.config/umbriel/config.toml`:
 ```toml
-[[window_rule]]
-match.app_id = "^kclip$"
-default_floating = true
-default_floating_size_px = { width = 780, height = 320 }
-default_position = { anchor = "center" }
+[[layer_rule]]
+match.namespace = "^kclip$"
 blur = true
-opacity = 0.95
-corner_radius = 28
-border_width = 1
-border_color_focused = "#504945"
-border_color_unfocused = "#3c3836"
+blur_optimized = false
+blur_ignore_alpha = 0.1
 ```
 
 ---
 
-## 2. Visual System & Color Palette
+## 2. Visual System & Gruvbox Dark Palette
 
-kclip uses high-contrast surfaces, muted borders, and neutral backgrounds for dark mode:
+kclip uses solid Gruvbox Dark surfaces aligned with the desktop theme:
 
 | Element | Color Value | Description |
 |:---|:---|:---|
-| **Window Background** | `rgba(28, 28, 30, 0.85)` | Deep translucent charcoal canvas |
-| **Window Border** | `rgba(255, 255, 255, 0.10)` | 1 px outer perimeter |
-| **Top Bar Divider** | `rgba(255, 255, 255, 0.06)` | 1 px horizontal rule below search |
-| **Card Header Surface**| `rgba(56, 56, 61, 0.95)` | Subtle raised grey top section of card |
-| **Card Content Surface**| `rgba(43, 43, 46, 0.98)` | Dark surface for card content preview |
-| **Active Card Border** | `rgba(255, 255, 255, 0.50)` | 2 px focus ring surrounding selected card |
-| **Hover Card Overlay** | `rgba(255, 255, 255, 0.04)` | Subtle brightness increase on pointer hover |
-| **Quick Paste Badge** | `rgba(0, 0, 0, 0.88)` / `#FFFFFF` | High-contrast pill in card corner |
-| **Primary Text** | `#EDEDED` (`rgba(237, 237, 237, 1.0)`) | Clean white for headings & text |
-| **Secondary Text** | `#8E8E93` (`rgba(142, 142, 147, 1.0)`) | Muted text for timestamps & sizes |
-| **Accent / Tag Active**| `#B8BB26` or `#E5A040` | Subtle warm accent matching desktop theme |
+| **Window Background** | `#282828` | Solid Gruvbox Dark `bg0` surface (`border-radius: 18px`) |
+| **Window Border** | `#504945` | 1 px `bg2` outer perimeter |
+| **Top Bar Divider** | `#3c3836` | 1 px horizontal rule below search |
+| **Search Surface** | `#1d2021` | `bg0_hard` pill input with `#d4be98` cursor-glide caret |
+| **Card Header Surface** | `#282828` | Header strip with kind icon, relative time, star, badge |
+| **Card Content Surface** | `#32302f` | `bg0_soft` surface for card content preview |
+| **Active Card Border** | `#b8bb26` | Gruvbox green focus border with inset glow |
+| **Hover Card Surface** | `#3c3836` | Subtle `bg1` highlight on pointer hover |
+| **Primary Text** | `#ebdbb2` / `#fbf1c7` | Gruvbox `fg1` / `fg0` |
+| **Secondary Text** | `#a89984` / `#928374` | Muted text for timestamps & sizes |
+| **Accent / Active Pill** | `#b8bb26` | Sliding capsule pill and focused border |
 
 ---
 

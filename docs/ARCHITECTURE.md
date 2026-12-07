@@ -8,14 +8,14 @@ This document defines the system architecture, subsystem boundaries, data flow, 
 
 1. **Strict Subsystem Isolation**:
    - UI (`kclip-ui`) never accesses SQLite directly or handles raw Wayland sockets.
-   - Clipboard capture (`kclip-capture`) has zero dependencies on GPUI.
+   - Clipboard capture (`kclip-capture`) has zero dependencies on GTK4 or `kclip-ui`.
    - Content processors (`kclip-processors`) are pure transformation pipelines without side-effects.
 2. **Single-Source Clipboard Engine**:
    - Only `kclip-capture` interacts with `ext-data-control-v1` / `zwlr-data-control-v1`.
 3. **Event Debouncing & Pipeline Integrity**:
    - Fast, non-blocking event reception decoupled from slow snapshot data reading and serialization.
 4. **Instant UI Responsiveness**:
-   - Zero synchronous I/O or database queries on the GPUI rendering thread.
+   - Zero blocking I/O or uncached PNG decoding on the GTK4 main loop.
    - Asynchronous pagination, thumbnail caching, and background search indexing.
 
 ---
@@ -39,14 +39,14 @@ kclip/
     ├── search/                 # FTS5 full-text indexing, fuzzy search, query parser
     ├── config/                 # YAML configuration parsing, schema validation, defaults
     ├── ipc/                    # UNIX domain socket server/client for daemon control
-    └── ui/                     # GPUI application, visual components, keyboard navigation
+    └── ui/                     # GTK4 layer-shell application, visual components, keyboard navigation
 ```
 
 ### Dependency Graph
 
 ```mermaid
 graph TD
-    UI[crates/ui (GPUI)] --> Core[crates/app-core]
+    UI[crates/ui (GTK4)] --> Core[crates/app-core]
     UI --> Content[crates/content]
     UI --> Storage[crates/storage]
     UI --> Search[crates/search]
@@ -95,7 +95,7 @@ Wayland data-control clipboard monitoring:
   - File lists: Parsing `text/uri-list` and validating path existence.
 - **Processors**:
   - Image thumbnailing: Downsamples large images to 200×200 pt thumbnails using `image` crate (Lanczos3/Triangle filter).
-  - Syntax highlighting: Tokenizes source code using `syntect` into highlighted spans for GPUI text rendering.
+  - Syntax highlighting: Code classification and snippet formatting for card rendering.
   - URL cleaning: Removes UTM and tracking query parameters (`utm_*`, `fbclid`, etc.).
 
 ### 3.4 `kclip-storage`
@@ -113,7 +113,7 @@ Wayland data-control clipboard monitoring:
 ### 3.6 `kclip-ipc` & `kclip-ui`
 - `kclip-ipc`: Standard UNIX domain socket at `$XDG_RUNTIME_DIR/kclip.sock`.
   - Commands: `Toggle`, `Show`, `Hide`, `Paste <id>`, `Clear`, `Quit`.
-- `kclip-ui`: GPUI frontend providing the floating card carousel:
-  - Floating horizontal window (`xdg_toplevel` with Umbriel window rules).
-  - 200×200 pt cards with two-tone header/body layout.
-  - Full keyboard control (`Left`/`Right`, `Enter`, `Shift+Enter`, `Super+1..9`, `Space`, `Esc`).
+- `kclip-ui`: GTK4 + `gtk4-layer-shell` frontend providing the pre-warmed card carousel:
+  - Resident `Layer::Top` Wayland layer-shell surface (`namespace = "kclip"`, `KeyboardMode::Exclusive`).
+  - Fixed 200x200 cards with two-tone header/body layout and Gruvbox Dark styling.
+  - Layout-independent physical keycode navigation (`h/j/k/l`, arrows, `Enter`, `1..9`, `Space`, `Esc`).
