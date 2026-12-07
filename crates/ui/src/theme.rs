@@ -1,77 +1,295 @@
-use gpui::Rgba;
-
-pub const fn rgba_hex(hex: u32) -> Rgba {
-    let r = ((hex >> 24) & 0xff) as f32 / 255.0;
-    let g = ((hex >> 16) & 0xff) as f32 / 255.0;
-    let b = ((hex >> 8) & 0xff) as f32 / 255.0;
-    let a = (hex & 0xff) as f32 / 255.0;
-    Rgba { r, g, b, a }
-}
-
-pub const fn with_alpha(mut c: Rgba, a: f32) -> Rgba {
-    c.a = a;
-    c
-}
-
 pub struct Theme;
 
 impl Theme {
-    // Window surface (translucent with backdrop blur in Umbriel)
-    pub const WINDOW_BG: Rgba = rgba_hex(0x16161ad8);
-    pub const WINDOW_BORDER: Rgba = rgba_hex(0xffffff18);
-    pub const WINDOW_RADIUS: f32 = 24.0;
-
-    // TopBar
-    pub const TOP_BAR_HEIGHT: f32 = 44.0;
-    pub const DIVIDER_COLOR: Rgba = rgba_hex(0xffffff10);
-    pub const SEARCH_BG: Rgba = rgba_hex(0x00000050);
-    pub const SEARCH_BORDER: Rgba = rgba_hex(0xffffff18);
-    pub const SEARCH_BORDER_FOCUSED: Rgba = rgba_hex(0x0a84ff80);
-    pub const SEARCH_TEXT: Rgba = rgba_hex(0xf5f5f7ff);
-    pub const SEARCH_PLACEHOLDER: Rgba = rgba_hex(0x8e8e93ff);
-
-    // Filter Chips
-    pub const CHIP_ACTIVE_BG: Rgba = rgba_hex(0xffffff28);
-    pub const CHIP_HOVER_BG: Rgba = rgba_hex(0xffffff18);
-    pub const CHIP_INACTIVE_BG: Rgba = rgba_hex(0xffffff0d);
-    pub const CHIP_ACTIVE_TEXT: Rgba = rgba_hex(0xffffffff);
-    pub const CHIP_INACTIVE_TEXT: Rgba = rgba_hex(0x98989dff);
-
-    // Cards
-    pub const CARD_WIDTH: f32 = 200.0;
-    pub const CARD_HEIGHT: f32 = 200.0;
-    pub const CARD_HEADER_HEIGHT: f32 = 40.0;
-    pub const CARD_CONTENT_HEIGHT: f32 = 160.0;
-    pub const CARD_GAP: f32 = 14.0;
-    pub const CARD_RADIUS: f32 = 14.0;
-
-    pub const CARD_HEADER_BG: Rgba = rgba_hex(0xffffff0e);
-    pub const CARD_CONTENT_BG: Rgba = rgba_hex(0x16161c55);
-    pub const CARD_BORDER: Rgba = rgba_hex(0xffffff15);
-    pub const CARD_BORDER_HOVER: Rgba = rgba_hex(0xffffff38);
-    pub const CARD_BORDER_SELECTED: Rgba = rgba_hex(0x0a84ffee); // Accent blue highlight
-
-    // Typography & Content
-    pub const TEXT_PRIMARY: Rgba = rgba_hex(0xf2f2f7ff);
-    pub const TEXT_SECONDARY: Rgba = rgba_hex(0x98989dff);
-    pub const TEXT_MUTED: Rgba = rgba_hex(0x636366ff);
-    pub const CODE_BG: Rgba = rgba_hex(0x00000040);
-
-    // Quick Paste Badge
-    pub const BADGE_BG: Rgba = rgba_hex(0xffffff18);
-    pub const BADGE_BORDER: Rgba = rgba_hex(0xffffff25);
-    pub const BADGE_TEXT: Rgba = rgba_hex(0xffffffdd);
-
-    // Kind Badges / Accents
-    pub const ACCENT_TEXT: Rgba = rgba_hex(0x64b4ffff);
-    pub const ACCENT_URL: Rgba = rgba_hex(0x34c759ff);
-    pub const ACCENT_CODE: Rgba = rgba_hex(0xff9f0aff);
-    pub const ACCENT_IMAGE: Rgba = rgba_hex(0xaf52deff);
-    pub const ACCENT_COLOR: Rgba = rgba_hex(0xff375fff);
-    pub const ACCENT_FILES: Rgba = rgba_hex(0x5ac8faff);
-    pub const ACCENT_AUDIO: Rgba = rgba_hex(0xff2d55ff);
-    pub const ACCENT_VIDEO: Rgba = rgba_hex(0xbf5af2ff);
+    pub const WINDOW_WIDTH: i32 = 840;
+    pub const WINDOW_HEIGHT: i32 = 276;
+    pub const TOP_BAR_HEIGHT: i32 = 44;
+    pub const CARD_WIDTH: i32 = 200;
+    pub const CARD_HEIGHT: i32 = 200;
+    pub const CARD_GAP: i32 = 14;
 }
+
+// Gruvbox Dark palette aligned with multibox theme.yaml
+pub const STYLE_CSS: &str = r#"
+window.kclip-window {
+    background-color: transparent;
+}
+
+.kclip-root {
+    background-color: #282828;
+    border: 1px solid #504945;
+    border-radius: 18px;
+}
+
+.top-bar {
+    min-height: 44px;
+    padding: 6px 14px;
+    border-bottom: 1px solid #3c3836;
+}
+
+.search-box {
+    background-color: #1d2021;
+    border: 1px solid #504945;
+    border-radius: 9999px;
+    padding: 0 11px;
+    min-height: 28px;
+    min-width: 185px;
+    transition: border-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+                background-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.search-box.focused {
+    border-color: #b8bb26;
+    background-color: #1d2021;
+}
+
+entry.search-entry {
+    all: unset;
+    color: #ebdbb2;
+    font-size: 12px;
+    min-height: 26px;
+    padding: 0 4px;
+    caret-color: transparent;
+}
+
+entry.search-entry placeholder {
+    color: #a89984;
+}
+
+.chip-slider-pill {
+    background-color: rgba(184, 187, 38, 0.20);
+    border: 1px solid rgba(184, 187, 38, 0.65);
+    border-radius: 9999px;
+}
+
+button.filter-chip {
+    all: unset;
+    background-color: #3c3836;
+    border: 1px solid transparent;
+    border-radius: 9999px;
+    padding: 3px 8px;
+    min-height: 0;
+    min-width: 0;
+    color: #a89984;
+    font-size: 11px;
+    font-weight: 500;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+                color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+button.filter-chip:hover {
+    background-color: #504945;
+    color: #ebdbb2;
+}
+
+button.filter-chip.active {
+    background-color: transparent;
+    border-color: transparent;
+    color: #fbf1c7;
+    font-weight: 600;
+}
+
+.carousel-scroll {
+    background: transparent;
+    min-height: 232px;
+}
+
+.carousel-scroll scrollbar {
+    background: transparent;
+    border: none;
+    margin: 0 14px 4px 14px;
+    min-height: 4px;
+}
+
+.carousel-scroll scrollbar trough {
+    background: transparent;
+    border: none;
+    min-height: 4px;
+}
+
+.carousel-scroll scrollbar slider {
+    background-color: rgba(212, 190, 152, 0.25);
+    border: none;
+    border-radius: 9999px;
+    min-height: 3px;
+    min-width: 28px;
+    margin: 0;
+    transition: background-color 150ms ease;
+}
+
+.carousel-scroll scrollbar slider:hover {
+    background-color: rgba(184, 187, 38, 0.65);
+}
+
+.carousel-box {
+    padding: 12px 16px;
+}
+
+.empty-state {
+    color: #a89984;
+    font-size: 13px;
+}
+
+.card {
+    background-color: #32302f;
+    border: 1px solid #504945;
+    border-radius: 12px;
+    min-width: 200px;
+    min-height: 200px;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+                border-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+                box-shadow 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.card:hover {
+    background-color: #3c3836;
+    border-color: #7c6f64;
+}
+
+.card.selected {
+    background-color: #3c3836;
+    border-color: #b8bb26;
+    box-shadow: inset 0 0 0 1px rgba(184, 187, 38, 0.65),
+                0 0 12px rgba(184, 187, 38, 0.16);
+}
+
+.card-header {
+    background-color: #282828;
+    border-top-left-radius: 11px;
+    border-top-right-radius: 11px;
+    min-height: 34px;
+    padding: 0 10px;
+}
+
+.card-body {
+    padding: 8px 10px;
+}
+
+.kind-label {
+    font-size: 10px;
+    font-weight: 700;
+}
+
+.kind-text { color: #83a598; }
+.kind-url { color: #b8bb26; }
+.kind-code { color: #fe8019; }
+.kind-image { color: #d3869b; }
+.kind-color { color: #fb4934; }
+.kind-files { color: #8ec07c; }
+.kind-audio { color: #fabd2f; }
+.kind-video { color: #d3869b; }
+
+.time-label {
+    color: #928374;
+    font-size: 10px;
+}
+
+.quick-badge {
+    background-color: rgba(60, 56, 54, 0.85);
+    border: 1px solid rgba(146, 131, 116, 0.45);
+    border-radius: 6px;
+    color: #ebdbb2;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    min-height: 0;
+}
+
+.card-text {
+    color: #ebdbb2;
+    font-size: 11px;
+}
+
+.card-code {
+    background-color: #1d2021;
+    border-radius: 8px;
+    padding: 6px;
+    color: #ebdbb2;
+    font-family: monospace;
+    font-size: 10px;
+}
+
+.card-title {
+    color: #fbf1c7;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.card-subtitle {
+    color: #a89984;
+    font-size: 10px;
+}
+
+.color-swatch {
+    border-radius: 10px;
+    border: 1px solid rgba(146, 131, 116, 0.45);
+    min-height: 76px;
+}
+
+button.media-btn {
+    all: unset;
+    background-color: rgba(80, 73, 69, 0.65);
+    border-radius: 9999px;
+    min-width: 32px;
+    min-height: 32px;
+    color: #ebdbb2;
+    transition: background-color 150ms ease;
+}
+
+button.media-btn:hover {
+    background-color: rgba(184, 187, 38, 0.35);
+}
+
+.media-progress trough {
+    background-color: rgba(80, 73, 69, 0.55);
+    border-radius: 3px;
+    min-height: 4px;
+}
+
+.media-progress progress {
+    background-color: #b8bb26;
+    border-radius: 3px;
+    min-height: 4px;
+}
+
+.overlay-backdrop {
+    background-color: rgba(29, 32, 33, 0.80);
+    border-radius: 18px;
+}
+
+.overlay-panel {
+    background-color: rgba(40, 40, 40, 0.96);
+    border: 1px solid #504945;
+    border-radius: 14px;
+    padding: 16px 20px;
+}
+
+.overlay-title {
+    color: #fbf1c7;
+    font-size: 14px;
+    font-weight: 700;
+}
+
+.overlay-row {
+    color: #d5c4a1;
+    font-size: 12px;
+}
+
+.open-with-item {
+    background-color: rgba(60, 56, 54, 0.65);
+    border-radius: 8px;
+    padding: 6px 12px;
+    color: #ebdbb2;
+    font-size: 12px;
+    transition: background-color 120ms ease;
+}
+
+.open-with-item.selected {
+    background-color: #b8bb26;
+    color: #1d2021;
+    font-weight: 700;
+}
+"#;
 
 pub fn format_relative_time(epoch_ms: i64) -> String {
     let now_ms = std::time::SystemTime::now()

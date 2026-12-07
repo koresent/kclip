@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use tracing::{debug, info, warn};
 use crate::error::IpcError;
 use crate::protocol::{IpcCommand, IpcResponse};
@@ -61,7 +62,12 @@ impl IpcServer {
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(30));
+                        let mut fds = [PollFd::new(&listener, PollFlags::IN)];
+                        let timeout = Timespec {
+                            tv_sec: 0,
+                            tv_nsec: 200_000_000,
+                        };
+                        let _ = poll(&mut fds, Some(&timeout));
                     }
                     Err(e) => {
                         warn!("IPC listener accept error: {}", e);

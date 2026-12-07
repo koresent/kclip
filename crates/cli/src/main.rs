@@ -45,32 +45,6 @@ enum Commands {
     Quit,
 }
 
-fn ui_pid_file_path() -> PathBuf {
-    std::env::var("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"))
-        .join("kclip-ui.pid")
-}
-
-fn get_running_ui_pid(pid_file: &std::path::Path) -> Option<i32> {
-    if !pid_file.exists() {
-        return None;
-    }
-    if let Ok(content) = std::fs::read_to_string(pid_file) {
-        if let Ok(pid) = content.trim().parse::<i32>() {
-            if unsafe { libc::kill(pid, 0) } == 0 {
-                if let Ok(cmdline) = std::fs::read_to_string(format!("/proc/{}/cmdline", pid)) {
-                    if cmdline.contains("kclip") {
-                        return Some(pid);
-                    }
-                }
-            }
-        }
-    }
-    let _ = std::fs::remove_file(pid_file);
-    None
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
@@ -107,39 +81,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             daemon::run_daemon(config)?;
         }
         Commands::Toggle => {
-            let pid_file = ui_pid_file_path();
-            if let Some(pid) = get_running_ui_pid(&pid_file) {
-                let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
-                let _ = std::fs::remove_file(&pid_file);
-                return Ok(());
-            }
-
-            let current_pid = std::process::id();
-            let _ = std::fs::write(&pid_file, current_pid.to_string());
-            spawn_wayland_focus_warp(current_pid);
-            let res = kclip_ui::launch_ui(config);
-            let _ = std::fs::remove_file(&pid_file);
-            res?;
+            send_or_report(&socket_path, IpcCommand::Toggle);
         }
         Commands::Show => {
-            let pid_file = ui_pid_file_path();
-            if get_running_ui_pid(&pid_file).is_some() {
-                return Ok(());
-            }
-
-            let current_pid = std::process::id();
-            let _ = std::fs::write(&pid_file, current_pid.to_string());
-            spawn_wayland_focus_warp(current_pid);
-            let res = kclip_ui::launch_ui(config);
-            let _ = std::fs::remove_file(&pid_file);
-            res?;
+            send_or_report(&socket_path, IpcCommand::Show);
         }
         Commands::Hide => {
-            let pid_file = ui_pid_file_path();
-            if let Some(pid) = get_running_ui_pid(&pid_file) {
-                let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
-                let _ = std::fs::remove_file(&pid_file);
-            }
+            send_or_report(&socket_path, IpcCommand::Hide);
         }
         Commands::Status => {
             send_or_report(&socket_path, IpcCommand::Status);
@@ -174,34 +122,4 @@ fn send_or_report(socket_path: &PathBuf, cmd: IpcCommand) {
             std::process::exit(1);
         }
     }
-}
-
-fn spawn_wayland_focus_warp(pid: u32) {
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(40));
-        let uid = unsafe { libc::getuid() };
-        let sock_path = format!("/run/user/{uid}/umbriel-wayland-0.sock");
-        if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(sock_path) {
-            use std::io::{BufRead, BufReader, Write};
-            let _ = stream.write_all(b"{\"cmd\":\"windows\"}\n");
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_ok() {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
-                    if let Some(wins) = val.get("ok").and_then(|v| v.as_array()) {
-                        for w in wins {
-                            if w.get("pid").and_then(|p| p.as_u64()) == Some(pid as u64) {
-                                if let Some(id) = w.get("id").and_then(|i| i.as_str()) {
-                                    let _ = std::process::Command::new("umbriel")
-                                        .args(["msg", "window-focus-warp", id])
-                                        .status();
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    });
 }

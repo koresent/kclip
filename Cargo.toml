@@ -42,8 +42,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rusqlite = { version = "0.32", features = ["bundled", "blob"] }
 directories = "5.0"
 tempfile = "3.12"
-rustix = { version = "1.0", features = ["pipe", "event"] }
+rustix = { version = "1.0", features = ["pipe", "event", "process"] }
 crossbeam-channel = "0.5"
+async-channel = "2.5"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }

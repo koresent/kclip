@@ -1,7 +1,8 @@
 use app_core::ContentKind;
-use gpui::{div, px, svg, Div, FontWeight, ParentElement, Styled, Svg};
+use gtk4::prelude::*;
+use gtk4::{Align, Box as GtkBox, Button, DrawingArea, Entry, Fixed, Orientation, Overlay};
 
-use crate::theme::Theme;
+use crate::assets::svg_image;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterKind {
@@ -72,147 +73,92 @@ impl FilterKind {
     }
 }
 
-pub fn render_search_icon() -> Svg {
-    svg()
-        .path("icons/search.svg")
-        .w(px(14.0))
-        .h(px(14.0))
-        .text_color(Theme::TEXT_SECONDARY)
+pub struct TopBarWidgets {
+    pub root: GtkBox,
+    pub search_box: GtkBox,
+    pub search_entry: Entry,
+    pub caret_area: DrawingArea,
+    pub chips_box: GtkBox,
+    pub chip_fixed: Fixed,
+    pub chip_pill: GtkBox,
+    pub chip_buttons: Vec<(FilterKind, Button)>,
 }
 
-pub struct TopBarView<'a> {
-    pub query: &'a str,
-    pub active_filter: FilterKind,
-    pub is_searching: bool,
-}
+pub fn build_top_bar() -> TopBarWidgets {
+    let root = GtkBox::new(Orientation::Horizontal, 10);
+    root.add_css_class("top-bar");
+    root.set_valign(Align::Center);
 
-impl<'a> TopBarView<'a> {
-    pub fn new(query: &'a str, active_filter: FilterKind, is_searching: bool) -> Self {
-        Self {
-            query,
-            active_filter,
-            is_searching,
+    let search_box = GtkBox::new(Orientation::Horizontal, 6);
+    search_box.add_css_class("search-box");
+    search_box.set_valign(Align::Center);
+
+    let search_icon = svg_image("search", 14);
+
+    let search_overlay = Overlay::new();
+    search_overlay.set_hexpand(true);
+    search_overlay.set_valign(Align::Center);
+
+    let search_entry = Entry::new();
+    search_entry.add_css_class("search-entry");
+    search_entry.set_placeholder_text(Some("Search history..."));
+    search_entry.set_hexpand(true);
+    search_entry.set_can_focus(false);
+    search_entry.set_valign(Align::Center);
+
+    let caret_area = DrawingArea::new();
+    caret_area.set_can_target(false);
+    caret_area.set_hexpand(true);
+    caret_area.set_vexpand(true);
+
+    search_overlay.set_child(Some(&search_entry));
+    search_overlay.add_overlay(&caret_area);
+
+    search_box.append(&search_icon);
+    search_box.append(&search_overlay);
+    root.append(&search_box);
+
+    let chips_overlay = Overlay::new();
+    chips_overlay.set_hexpand(true);
+    chips_overlay.set_halign(Align::End);
+    chips_overlay.set_valign(Align::Center);
+
+    let chip_fixed = Fixed::new();
+    chip_fixed.set_can_target(false);
+    let chip_pill = GtkBox::new(Orientation::Horizontal, 0);
+    chip_pill.add_css_class("chip-slider-pill");
+    chip_pill.set_can_target(false);
+    chip_fixed.put(&chip_pill, 0.0, 0.0);
+
+    let chips_box = GtkBox::new(Orientation::Horizontal, 4);
+    chips_box.set_valign(Align::Center);
+
+    let mut chip_buttons = Vec::with_capacity(FilterKind::ALL.len());
+    for filter in FilterKind::ALL {
+        let btn = Button::with_label(filter.label());
+        btn.add_css_class("filter-chip");
+        btn.set_can_focus(false);
+        btn.set_valign(Align::Center);
+        if filter == FilterKind::All {
+            btn.add_css_class("active");
         }
+        chips_box.append(&btn);
+        chip_buttons.push((filter, btn));
     }
 
-    pub fn render(self) -> Div {
-        div()
-            .h(px(Theme::TOP_BAR_HEIGHT))
-            .w_full()
-            .px(px(16.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .border_b_1()
-            .border_color(Theme::DIVIDER_COLOR)
-            .child(self.render_search_bar())
-            .child(self.render_filter_chips())
-    }
+    chips_overlay.set_child(Some(&chips_box));
+    chips_overlay.add_overlay(&chip_fixed);
 
-    fn render_search_bar(&self) -> Div {
-        let border_color = if self.is_searching {
-            Theme::SEARCH_BORDER_FOCUSED
-        } else {
-            Theme::SEARCH_BORDER
-        };
+    root.append(&chips_overlay);
 
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(10.0))
-            .h(px(28.0))
-            .w(px(220.0))
-            .rounded(px(14.0))
-            .bg(Theme::SEARCH_BG)
-            .border_1()
-            .border_color(border_color)
-            .child(render_search_icon())
-            .child(
-                if self.query.is_empty() {
-                    let mut text_box = div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(2.0));
-                    if self.is_searching {
-                        text_box = text_box.child(
-                            div()
-                                .w(px(1.5))
-                                .h(px(13.0))
-                                .rounded_full()
-                                .bg(Theme::ACCENT_TEXT),
-                        );
-                    }
-                    text_box.child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(Theme::SEARCH_PLACEHOLDER)
-                            .child("Search history..."),
-                    )
-                } else {
-                    let mut text_box = div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(Theme::SEARCH_TEXT)
-                                .child(self.query.to_string()),
-                        );
-                    if self.is_searching {
-                        text_box = text_box.child(
-                            div()
-                                .w(px(1.5))
-                                .h(px(13.0))
-                                .ml(px(1.0))
-                                .rounded_full()
-                                .bg(Theme::ACCENT_TEXT),
-                        );
-                    }
-                    text_box
-                },
-            )
-    }
-
-    fn render_filter_chips(&self) -> Div {
-        let mut chips = div().flex().flex_row().items_center().gap(px(6.0));
-
-        for filter in FilterKind::ALL {
-            let is_active = filter == self.active_filter;
-            let (bg, text_color, weight) = if is_active {
-                (
-                    Theme::CHIP_ACTIVE_BG,
-                    Theme::CHIP_ACTIVE_TEXT,
-                    FontWeight::SEMIBOLD,
-                )
-            } else {
-                (
-                    Theme::CHIP_INACTIVE_BG,
-                    Theme::CHIP_INACTIVE_TEXT,
-                    FontWeight::NORMAL,
-                )
-            };
-
-            chips = chips.child(
-                div()
-                    .px(px(9.0))
-                    .py(px(3.0))
-                    .rounded(px(10.0))
-                    .bg(bg)
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .font_weight(weight)
-                            .text_color(text_color)
-                            .child(filter.label()),
-                    ),
-            );
-        }
-
-        chips
+    TopBarWidgets {
+        root,
+        search_box,
+        search_entry,
+        caret_area,
+        chips_box,
+        chip_fixed,
+        chip_pill,
+        chip_buttons,
     }
 }

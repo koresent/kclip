@@ -1,29 +1,38 @@
-use std::path::PathBuf;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tracing::{error, info};
 
 use app_core::ContentKind;
 use content::ClipboardItem;
-use gpui::{
-    div, px, svg, AnyElement, App, AppContext, Bounds, Context, ElementId, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Point, Render, ScrollDelta, ScrollWheelEvent, Size,
-    StatefulInteractiveElement, Styled, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions,
+use gtk4::gdk;
+use gtk4::glib;
+use gtk4::prelude::*;
+use gtk4::{
+    Align, Application, ApplicationWindow, Box as GtkBox, CssProvider, DrawingArea,
+    EventControllerKey, EventControllerScroll, EventControllerScrollFlags, Fixed, GestureClick,
+    Label, Orientation, Overlay, PolicyType, PropagationPhase, ScrolledWindow,
 };
+use gtk4_layer_shell::{KeyboardMode, Layer, LayerShell};
 use kclip_config::AppConfig;
-use kclip_ipc::{resolve_socket_path, IpcClient, IpcCommand};
-use storage::{BlobStore, Database};
+use storage::Database;
+use tracing::{error, info};
 
-use crate::assets::KclipAssetSource;
-use crate::card::CardView;
-use std::collections::HashMap;
-
+use crate::card::{build_card, CardParams};
 use crate::launcher::{self, AppChoice};
 use crate::player::MediaPlayer;
-use crate::theme::Theme;
-use crate::top_bar::{render_search_icon, FilterKind};
+use crate::theme::{Theme, STYLE_CSS};
+use crate::top_bar::{build_top_bar, FilterKind};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiEvent {
+    Toggle,
+    Show,
+    Hide,
+    HistoryUpdated,
+    Quit,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppMode {
@@ -33,131 +42,25 @@ pub enum AppMode {
     OpenWith,
 }
 
-pub const CHIP_GAP: f32 = 6.0;
-
-pub fn chip_width(filter: FilterKind) -> f32 {
-    match filter {
-        FilterKind::All => 34.0,
-        FilterKind::Text => 40.0,
-        FilterKind::Code => 42.0,
-        FilterKind::Urls => 44.0,
-        FilterKind::Images => 54.0,
-        FilterKind::Audio => 46.0,
-        FilterKind::Video => 46.0,
-        FilterKind::Files => 44.0,
-        FilterKind::Colors => 52.0,
-    }
-}
-
-fn get_chip_layout(filter: FilterKind) -> (f32, f32) {
-    let mut x = 0.0;
-    for f in FilterKind::ALL {
-        let w = chip_width(f);
-        if f == filter {
-            return (x, w);
-        }
-        x += w + CHIP_GAP;
-    }
-    (0.0, 34.0)
-}
-
-#[derive(Debug, Clone)]
-pub struct ScrollbarDragState {
-    pub hash: String,
-    pub total_lines: usize,
-    pub drag_start_y: f32,
-    pub start_scroll_line: usize,
-}
-
-pub struct KclipAppView {
+struct UiState {
     db: Arc<Mutex<Database>>,
-    socket_path: PathBuf,
+    on_paste: Arc<dyn Fn(i64) + Send + Sync>,
     search_query: String,
     active_filter: FilterKind,
     selected_index: usize,
-    scroll_offset_index: usize,
-    scroll_x: f32,
-    target_scroll_x: f32,
-    wheel_accumulator: f32,
-    chip_pill_x: f32,
-    chip_pill_w: f32,
     text_scroll_lines: HashMap<String, usize>,
-    scrollbar_drag: Option<ScrollbarDragState>,
-    media_scrub_drag: Option<usize>,
-    was_dragging_scrollbar: bool,
     items: Vec<ClipboardItem>,
-    focus_handle: FocusHandle,
-    start_time: std::time::Instant,
     mode: AppMode,
     media_player: MediaPlayer,
     open_with_apps: Vec<AppChoice>,
     open_with_selected: usize,
+    dirty: bool,
+    suppress_search_signal: bool,
 }
 
-impl KclipAppView {
-    pub fn new(
-        db: Arc<Mutex<Database>>,
-        socket_path: PathBuf,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let focus_handle = cx.focus_handle();
-        let (init_pill_x, init_pill_w) = get_chip_layout(FilterKind::All);
-        let mut view = Self {
-            db,
-            socket_path,
-            search_query: String::new(),
-            active_filter: FilterKind::All,
-            selected_index: 0,
-            scroll_offset_index: 0,
-            scroll_x: 0.0,
-            target_scroll_x: 0.0,
-            wheel_accumulator: 0.0,
-            chip_pill_x: init_pill_x,
-            chip_pill_w: init_pill_w,
-            text_scroll_lines: HashMap::new(),
-            scrollbar_drag: None,
-            media_scrub_drag: None,
-            was_dragging_scrollbar: false,
-            items: Vec::new(),
-            focus_handle,
-            start_time: std::time::Instant::now(),
-            mode: AppMode::Normal,
-            media_player: MediaPlayer::new(),
-            open_with_apps: Vec::new(),
-            open_with_selected: 0,
-        };
-        view.refresh_items();
-        view
-    }
-
-    pub fn set_filter(&mut self, filter: FilterKind, cx: &mut Context<Self>) {
-        if self.active_filter != filter {
-            self.active_filter = filter;
-            self.selected_index = 0;
-            self.scroll_offset_index = 0;
-            self.update_target_scroll();
-            self.refresh_items();
-            cx.notify();
-        }
-    }
-
-    pub fn cycle_filter(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let current_idx = FilterKind::ALL
-            .iter()
-            .position(|f| *f == self.active_filter)
-            .unwrap_or(0) as isize;
-        let total = FilterKind::ALL.len() as isize;
-        let next_idx = ((current_idx + delta).rem_euclid(total)) as usize;
-        self.set_filter(FilterKind::ALL[next_idx], cx);
-    }
-
-    fn update_target_scroll(&mut self) {
-        let card_pitch = Theme::CARD_WIDTH + Theme::CARD_GAP;
-        self.target_scroll_x = (self.scroll_offset_index as f32) * card_pitch;
-    }
-
-    pub fn refresh_items(&mut self) {
-        let loaded_items = {
+impl UiState {
+    fn refresh_items(&mut self) {
+        let loaded = {
             let db_lock = match self.db.lock() {
                 Ok(db) => db,
                 Err(e) => {
@@ -166,1105 +69,1221 @@ impl KclipAppView {
                 }
             };
 
-            if self.search_query.trim().is_empty() {
-                let all = db_lock.list_items(30, 0).unwrap_or_default();
-                if self.active_filter == FilterKind::All {
-                    all
-                } else {
-                    all.into_iter()
-                        .filter(|item| self.active_filter.matches(item.kind))
-                        .collect()
-                }
+            let raw = if self.search_query.trim().is_empty() {
+                db_lock.list_items(20, 0).unwrap_or_default()
             } else {
-                let results = db_lock.search_items(&self.search_query, 30).unwrap_or_default();
-                if self.active_filter == FilterKind::All {
-                    results
-                } else {
-                    results
-                        .into_iter()
-                        .filter(|item| self.active_filter.matches(item.kind))
-                        .collect()
-                }
+                db_lock.search_items(&self.search_query, 20).unwrap_or_default()
+            };
+
+            if self.active_filter == FilterKind::All {
+                raw
+            } else {
+                raw.into_iter()
+                    .filter(|item| self.active_filter.matches(item.kind))
+                    .collect()
             }
         };
 
-        self.items = loaded_items;
+        self.items = loaded;
         if self.selected_index >= self.items.len() {
             self.selected_index = self.items.len().saturating_sub(1);
         }
-        if self.selected_index < self.scroll_offset_index {
-            self.scroll_offset_index = self.selected_index;
-        }
-        self.update_target_scroll();
+        self.dirty = false;
     }
+}
 
-    fn select_and_paste(&mut self, index: usize, _window: &mut Window, cx: &mut App) {
-        self.media_player.stop();
-        if let Some(item) = self.items.get(index) {
-            if let Some(id) = item.id {
-                info!("Selecting and pasting item #{}", id);
-                match IpcClient::send(&self.socket_path, &IpcCommand::Paste { id }, Duration::from_millis(500)) {
-                    Ok(resp) => info!("Paste response: {:?}", resp),
-                    Err(e) => error!("Failed to send Paste command via IPC: {}", e),
+#[derive(Clone, Copy)]
+struct CaretGlide {
+    prev_x: f64,
+    cur_x: f64,
+    start_us: i64,
+}
+
+#[derive(Clone, Copy)]
+struct ChipPillAnim {
+    cur_x: f64,
+    cur_w: f64,
+    target_x: f64,
+    target_w: f64,
+    height: f64,
+    initialized: bool,
+}
+
+struct UiRefs {
+    window: ApplicationWindow,
+    root_box: GtkBox,
+    search_box: GtkBox,
+    search_entry: gtk4::Entry,
+    caret_area: DrawingArea,
+    caret_glide: Cell<CaretGlide>,
+    chips_box: GtkBox,
+    chip_fixed: Fixed,
+    chip_pill: GtkBox,
+    chip_pill_anim: Cell<ChipPillAnim>,
+    chip_buttons: Vec<(FilterKind, gtk4::Button)>,
+    scroll: ScrolledWindow,
+    cards_box: GtkBox,
+    card_widgets: RefCell<Vec<GtkBox>>,
+    target_scroll_x: Cell<f64>,
+    rendered_selected: Cell<usize>,
+    help_overlay: GtkBox,
+    open_with_overlay: GtkBox,
+    open_with_list: GtkBox,
+}
+
+fn measure_caret_x(entry: &gtk4::Entry) -> f64 {
+    let text = entry.text();
+    let pos = entry.position().max(0) as usize;
+    let prefix: String = text.chars().take(pos).collect();
+    let layout = entry.create_pango_layout(Some(&prefix));
+    let (w, _) = layout.pixel_size();
+    (w as f64) + 4.0
+}
+
+fn trigger_caret_glide(refs: &UiRefs) {
+    let next_x = measure_caret_x(&refs.search_entry);
+    let mut glide = refs.caret_glide.get();
+    if (next_x - glide.cur_x).abs() > 0.5 {
+        glide.prev_x = glide.cur_x;
+        glide.cur_x = next_x;
+        glide.start_us = glib::monotonic_time();
+        refs.caret_glide.set(glide);
+    }
+    refs.caret_area.queue_draw();
+}
+
+fn update_chip_pill_target(refs: &UiRefs, active_filter: FilterKind) {
+    for (kind, btn) in &refs.chip_buttons {
+        if *kind == active_filter {
+            if let Some(bounds) = btn.compute_bounds(&refs.chips_box) {
+                let mut anim = refs.chip_pill_anim.get();
+                let x = bounds.x() as f64;
+                let w = bounds.width() as f64;
+                let h = bounds.height() as f64;
+                if w > 1.0 {
+                    if !anim.initialized {
+                        anim.cur_x = x;
+                        anim.cur_w = w;
+                        anim.initialized = true;
+                    }
+                    anim.target_x = x;
+                    anim.target_w = w;
+                    anim.height = h;
+                    refs.chip_pill_anim.set(anim);
                 }
             }
-        }
-        cx.quit();
-    }
-
-    fn toggle_media(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(item) = self.items.get(index) {
-            if item.kind == ContentKind::Audio || item.kind == ContentKind::Video {
-                if let Some(path) = launcher::resolve_or_dump_item(item) {
-                    self.media_player.play(&path, item.hash.clone());
-                    cx.notify();
-                }
-            }
+            break;
         }
     }
+}
 
-    fn open_xdg_default(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(item) = self.items.get(index) {
-            let _ = launcher::open_item_default(item);
-            cx.notify();
-        }
-    }
-
-    fn open_with_menu(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(item) = self.items.get(index) {
-            self.open_with_apps = launcher::get_registered_apps(item);
-            self.open_with_selected = 0;
-            self.mode = AppMode::OpenWith;
-            cx.notify();
-        }
-    }
-
-    fn delete_selected(&mut self, cx: &mut Context<Self>) {
-        if let Some(item) = self.items.get(self.selected_index) {
-            if let Some(id) = item.id {
-                if let Ok(mut db) = self.db.lock() {
-                    let _ = db.delete_item(id);
-                }
-                self.refresh_items();
-                cx.notify();
+fn fade_in_widget(widget: &impl IsA<gtk4::Widget>, from_opacity: f64, duration_us: f64) {
+    widget.set_opacity(from_opacity);
+    let start_us = Cell::new(None::<i64>);
+    widget.add_tick_callback(move |w, clock| {
+        let now = clock.frame_time();
+        let t0 = match start_us.get() {
+            Some(t) => t,
+            None => {
+                start_us.set(Some(now));
+                now
             }
-        }
-    }
-
-    fn scroll_left(&mut self, cx: &mut Context<Self>) {
-        if self.selected_index > 0 {
-            self.selected_index -= 1;
-            if self.selected_index < self.scroll_offset_index {
-                self.scroll_offset_index = self.selected_index;
-            }
-            self.update_target_scroll();
-            cx.notify();
-        }
-    }
-
-    fn scroll_right(&mut self, cx: &mut Context<Self>) {
-        if self.selected_index + 1 < self.items.len() {
-            self.selected_index += 1;
-            if self.selected_index >= self.scroll_offset_index + 3 {
-                self.scroll_offset_index = self.selected_index.saturating_sub(2);
-            }
-            self.update_target_scroll();
-            cx.notify();
-        }
-    }
-
-    fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let key = event.keystroke.key.as_str();
-
-        match self.mode {
-            AppMode::Help => {
-                if key == "escape" || key == "?" {
-                    self.mode = AppMode::Normal;
-                    cx.notify();
-                }
-            }
-            AppMode::OpenWith => {
-                match key {
-                    "escape" => {
-                        self.mode = AppMode::Normal;
-                        cx.notify();
-                    }
-                    "j" | "down" => {
-                        if !self.open_with_apps.is_empty() {
-                            self.open_with_selected = (self.open_with_selected + 1) % self.open_with_apps.len();
-                            cx.notify();
-                        }
-                    }
-                    "k" | "up" => {
-                        if !self.open_with_apps.is_empty() {
-                            if self.open_with_selected == 0 {
-                                self.open_with_selected = self.open_with_apps.len() - 1;
-                            } else {
-                                self.open_with_selected -= 1;
-                            }
-                            cx.notify();
-                        }
-                    }
-                    "enter" => {
-                        if let Some(app) = self.open_with_apps.get(self.open_with_selected) {
-                            if let Some(item) = self.items.get(self.selected_index) {
-                                let _ = launcher::open_item_with_app(item, &app.desktop_id);
-                            }
-                        }
-                        self.mode = AppMode::Normal;
-                        cx.quit();
-                    }
-                    _ => {}
-                }
-            }
-            AppMode::Search => {
-                match key {
-                    "escape" => {
-                        self.mode = AppMode::Normal;
-                        cx.notify();
-                    }
-                    "enter" => {
-                        if !self.items.is_empty() {
-                            self.select_and_paste(self.selected_index, window, cx);
-                        }
-                    }
-                    "tab" => {
-                        let delta = if event.keystroke.modifiers.shift { -1 } else { 1 };
-                        self.cycle_filter(delta, cx);
-                    }
-                    "backtab" => {
-                        self.cycle_filter(-1, cx);
-                    }
-                    "backspace" => {
-                        if !self.search_query.is_empty() {
-                            self.search_query.pop();
-                            self.selected_index = 0;
-                            self.scroll_offset_index = 0;
-                            self.refresh_items();
-                            cx.notify();
-                        }
-                    }
-                    _ => {
-                        if let Some(ref char_str) = event.keystroke.key_char {
-                            if !event.keystroke.modifiers.platform
-                                && !event.keystroke.modifiers.control
-                                && !char_str.chars().any(|c| c.is_control())
-                            {
-                                self.search_query.push_str(char_str);
-                                self.selected_index = 0;
-                                self.scroll_offset_index = 0;
-                                self.refresh_items();
-                                cx.notify();
-                            }
-                        }
-                    }
-                }
-            }
-            AppMode::Normal => {
-                match key {
-                    "escape" => {
-                        self.media_player.stop();
-                        cx.quit();
-                    }
-                    "enter" => {
-                        if !self.items.is_empty() {
-                            self.select_and_paste(self.selected_index, window, cx);
-                        }
-                    }
-                    // VIM navigation
-                    "h" | "left" => {
-                        self.scroll_left(cx);
-                    }
-                    "l" | "right" => {
-                        self.scroll_right(cx);
-                    }
-                    "j" | "down" => {
-                        self.scroll_right(cx);
-                    }
-                    "k" | "up" => {
-                        self.scroll_left(cx);
-                    }
-                    "0" | "^" => {
-                        self.selected_index = 0;
-                        self.scroll_offset_index = 0;
-                        self.update_target_scroll();
-                        cx.notify();
-                    }
-                    "$" => {
-                        self.selected_index = self.items.len().saturating_sub(1);
-                        self.scroll_offset_index = self.selected_index.saturating_sub(2);
-                        self.update_target_scroll();
-                        cx.notify();
-                    }
-                    "w" => {
-                        // Jump forward 3 cards
-                        for _ in 0..3 {
-                            self.scroll_right(cx);
-                        }
-                    }
-                    "b" => {
-                        // Jump backward 3 cards
-                        for _ in 0..3 {
-                            self.scroll_left(cx);
-                        }
-                    }
-                    // Search mode activation
-                    "/" | "i" => {
-                        self.mode = AppMode::Search;
-                        cx.notify();
-                    }
-                    // Help cheatsheet
-                    "?" => {
-                        self.mode = AppMode::Help;
-                        cx.notify();
-                    }
-                    // Media controls
-                    "space" | "p" => {
-                        self.toggle_media(self.selected_index, cx);
-                    }
-                    "s" => {
-                        self.media_player.stop();
-                        cx.notify();
-                    }
-                    "[" => {
-                        self.media_player.seek_relative(-5.0);
-                        cx.notify();
-                    }
-                    "]" => {
-                        self.media_player.seek_relative(5.0);
-                        cx.notify();
-                    }
-                    // Open with XDG default
-                    "o" if !event.keystroke.modifiers.shift => {
-                        self.open_xdg_default(self.selected_index, cx);
-                    }
-                    // Open With custom app menu
-                    "O" | "a" | "o" if event.keystroke.modifiers.shift => {
-                        self.open_with_menu(self.selected_index, cx);
-                    }
-                    // Delete item
-                    "x" | "d" => {
-                        self.delete_selected(cx);
-                    }
-                    // Cycle filters
-                    "tab" => {
-                        let delta = if event.keystroke.modifiers.shift { -1 } else { 1 };
-                        self.cycle_filter(delta, cx);
-                    }
-                    "backtab" => {
-                        self.cycle_filter(-1, cx);
-                    }
-                    "H" => {
-                        self.cycle_filter(-1, cx);
-                    }
-                    "L" => {
-                        self.cycle_filter(1, cx);
-                    }
-                    // Scroll text preview on current card
-                    "J" => {
-                        if let Some(item) = self.items.get(self.selected_index) {
-                            let entry = self.text_scroll_lines.entry(item.hash.clone()).or_insert(0);
-                            *entry = entry.saturating_add(3);
-                            cx.notify();
-                        }
-                    }
-                    "K" => {
-                        if let Some(item) = self.items.get(self.selected_index) {
-                            let entry = self.text_scroll_lines.entry(item.hash.clone()).or_insert(0);
-                            *entry = entry.saturating_sub(3);
-                            cx.notify();
-                        }
-                    }
-                    // Alt+1..9 direct filter jump
-                    k if event.keystroke.modifiers.alt
-                        && k.len() == 1
-                        && k.chars().next().unwrap().is_ascii_digit() =>
-                    {
-                        let digit = k.parse::<usize>().unwrap_or(0);
-                        if digit >= 1 && digit <= FilterKind::ALL.len() {
-                            self.set_filter(FilterKind::ALL[digit - 1], cx);
-                        }
-                    }
-                    // Number quick-paste
-                    k if k.len() == 1
-                        && k.chars().next().unwrap().is_ascii_digit()
-                        && k != "0" =>
-                    {
-                        let digit = k.parse::<usize>().unwrap_or(0);
-                        if digit >= 1 && digit <= 9 && digit - 1 < self.items.len() {
-                            self.select_and_paste(digit - 1, window, cx);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_focused = self.mode == AppMode::Search;
-        let border_color = if is_focused {
-            Theme::SEARCH_BORDER_FOCUSED
-        } else {
-            Theme::SEARCH_BORDER
         };
-
-        let mut search_box = div()
-            .id("search-input")
-            .cursor_text()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .px(px(10.0))
-            .h(px(28.0))
-            .w(px(220.0))
-            .rounded(px(14.0))
-            .bg(Theme::SEARCH_BG)
-            .border_1()
-            .border_color(border_color)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.mode = AppMode::Search;
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(render_search_icon())
-                    .child(
-                        if self.search_query.is_empty() {
-                            let mut text_box = div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(2.0));
-                            if is_focused {
-                                let elapsed = self.start_time.elapsed().as_secs_f32();
-                                let cursor_alpha = 0.25 + 0.75 * (elapsed * std::f32::consts::PI).sin().abs();
-                                text_box = text_box.child(
-                                    div()
-                                        .w(px(1.5))
-                                        .h(px(13.0))
-                                        .rounded_full()
-                                        .bg(Theme::ACCENT_TEXT)
-                                        .opacity(cursor_alpha),
-                                );
-                            } else {
-                                text_box = text_box.child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(Theme::SEARCH_PLACEHOLDER)
-                                        .child("Search history..."),
-                                );
-                            }
-                            text_box
-                        } else {
-                            let mut text_box = div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(Theme::SEARCH_TEXT)
-                                        .child(self.search_query.clone()),
-                                );
-                            if is_focused {
-                                let elapsed = self.start_time.elapsed().as_secs_f32();
-                                let cursor_alpha = 0.25 + 0.75 * (elapsed * std::f32::consts::PI).sin().abs();
-                                text_box = text_box.child(
-                                    div()
-                                        .w(px(1.5))
-                                        .h(px(13.0))
-                                        .ml(px(1.0))
-                                        .rounded_full()
-                                        .bg(Theme::ACCENT_TEXT)
-                                        .opacity(cursor_alpha),
-                                );
-                            }
-                            text_box
-                        },
-                    ),
-            );
-
-        if !self.search_query.is_empty() {
-            search_box = search_box.child(
-                div()
-                    .id("clear-search-btn")
-                    .cursor_pointer()
-                    .p(px(2.0))
-                    .rounded_full()
-                    .hover(|s| s.bg(gpui::rgba(0xffffff20)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.search_query.clear();
-                        this.selected_index = 0;
-                        this.scroll_offset_index = 0;
-                        this.refresh_items();
-                        cx.notify();
-                    }))
-                    .child(
-                        svg()
-                            .path("icons/close.svg")
-                            .size(px(12.0))
-                            .text_color(Theme::TEXT_MUTED),
-                    ),
-            );
+        let elapsed = (now - t0).max(0) as f64 / duration_us;
+        if elapsed >= 1.0 {
+            w.set_opacity(1.0);
+            glib::ControlFlow::Break
+        } else {
+            let ease = 1.0 - (1.0 - elapsed).powi(3);
+            w.set_opacity(from_opacity + (1.0 - from_opacity) * ease);
+            glib::ControlFlow::Continue
         }
+    });
+}
 
-        let mut chips_row = div()
-            .relative()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(CHIP_GAP))
-            .child(
-                div()
-                    .absolute()
-                    .left(px(self.chip_pill_x))
-                    .top(px(0.0))
-                    .w(px(self.chip_pill_w))
-                    .h(px(22.0))
-                    .rounded(px(11.0))
-                    .bg(Theme::CHIP_ACTIVE_BG),
-            );
+fn scroll_target_for_index(refs: &UiRefs, selected_idx: usize, total_items: usize) {
+    if total_items == 0 {
+        refs.target_scroll_x.set(0.0);
+        return;
+    }
+    let adj = refs.scroll.hadjustment();
+    let card_pitch = (Theme::CARD_WIDTH + Theme::CARD_GAP) as f64;
+    let card_x = 16.0 + (selected_idx as f64) * card_pitch;
+    let card_right = card_x + Theme::CARD_WIDTH as f64 + 16.0;
+    let page_w = adj.page_size().max(Theme::WINDOW_WIDTH as f64);
+    let current = refs.target_scroll_x.get();
+    let max_scroll = (adj.upper() - page_w).max(0.0);
 
-        for filter in FilterKind::ALL {
-            let is_active = filter == self.active_filter;
-            let (text_color, weight) = if is_active {
-                (Theme::CHIP_ACTIVE_TEXT, FontWeight::SEMIBOLD)
-            } else {
-                (Theme::CHIP_INACTIVE_TEXT, FontWeight::NORMAL)
-            };
-            let chip_w = chip_width(filter);
+    if card_x < current + 16.0 {
+        refs.target_scroll_x.set((card_x - 16.0).clamp(0.0, max_scroll));
+    } else if card_right > current + page_w {
+        refs.target_scroll_x.set((card_right - page_w).clamp(0.0, max_scroll));
+    }
+}
 
-            chips_row = chips_row.child(
-                div()
-                    .id(ElementId::Name(filter.label().into()))
-                    .cursor_pointer()
-                    .w(px(chip_w))
-                    .h(px(22.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(11.0))
-                    .hover(move |s| {
-                        if !is_active {
-                            s.bg(Theme::CHIP_HOVER_BG)
-                        } else {
-                            s
-                        }
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_filter(filter, cx);
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .font_weight(weight)
-                            .text_color(text_color)
-                            .child(filter.label()),
-                    ),
-            );
+fn update_selection_only(state: &Rc<RefCell<UiState>>, refs: &Rc<UiRefs>) {
+    let (mode, selected_idx, total_items) = {
+        let st = state.borrow();
+        (st.mode, st.selected_index, st.items.len())
+    };
+
+    if mode == AppMode::Search {
+        refs.search_box.add_css_class("focused");
+        refs.search_entry.set_can_focus(true);
+    } else {
+        refs.search_box.remove_css_class("focused");
+        refs.search_entry.set_can_focus(false);
+    }
+    refs.caret_area.queue_draw();
+
+    let prev_idx = refs.rendered_selected.get();
+    if prev_idx != selected_idx {
+        let cards = refs.card_widgets.borrow();
+        if let Some(old_card) = cards.get(prev_idx) {
+            old_card.remove_css_class("selected");
         }
-
-        let help_btn = div()
-            .id("help-modal-trigger")
-            .cursor_pointer()
-            .w(px(22.0))
-            .h(px(22.0))
-            .rounded_full()
-            .bg(if self.mode == AppMode::Help { Theme::CHIP_ACTIVE_BG } else { gpui::rgba(0xffffff0e) })
-            .hover(|s| s.bg(gpui::rgba(0xffffff20)))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(11.0))
-            .font_weight(FontWeight::BOLD)
-            .text_color(if self.mode == AppMode::Help { Theme::CHIP_ACTIVE_TEXT } else { Theme::TEXT_MUTED })
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.mode = if this.mode == AppMode::Help { AppMode::Normal } else { AppMode::Help };
-                cx.notify();
-            }))
-            .child("?");
-
-        let right_controls = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .child(chips_row)
-            .child(help_btn);
-
-        let left_section = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .child(
-                svg()
-                    .path("icons/logo.svg")
-                    .size(px(20.0))
-            )
-            .child(search_box);
-
-        div()
-            .h(px(Theme::TOP_BAR_HEIGHT))
-            .w_full()
-            .px(px(16.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .border_b_1()
-            .border_color(Theme::DIVIDER_COLOR)
-            .child(left_section)
-            .child(right_controls)
+        if let Some(new_card) = cards.get(selected_idx) {
+            new_card.add_css_class("selected");
+        }
+        refs.rendered_selected.set(selected_idx);
     }
 
-    fn render_carousel(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.items.is_empty() {
-            return div()
-                .h(px(Theme::CARD_HEIGHT + 32.0))
-                .w_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(8.0))
-                .child(
-                    svg()
-                        .path("icons/clipboard.svg")
-                        .size(px(32.0))
-                        .text_color(Theme::TEXT_MUTED),
-                )
-                .child(
-                    div()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(px(13.0))
-                        .text_color(Theme::TEXT_SECONDARY)
-                        .child("No clipboard history found"),
-                )
-                .into_any_element();
+    scroll_target_for_index(refs, selected_idx, total_items);
+    refs.help_overlay.set_visible(mode == AppMode::Help);
+    refs.open_with_overlay.set_visible(mode == AppMode::OpenWith);
+}
+
+fn rebuild_ui(state: &Rc<RefCell<UiState>>, refs: &Rc<UiRefs>) {
+    let st = state.borrow();
+
+    // Update search focus styling
+    if st.mode == AppMode::Search {
+        refs.search_box.add_css_class("focused");
+        refs.search_entry.set_can_focus(true);
+    } else {
+        refs.search_box.remove_css_class("focused");
+        refs.search_entry.set_can_focus(false);
+    }
+    refs.caret_area.queue_draw();
+
+    // Update active filter chip
+    let active_filter = st.active_filter;
+    for (kind, btn) in &refs.chip_buttons {
+        if *kind == active_filter {
+            btn.add_css_class("active");
+        } else {
+            btn.remove_css_class("active");
         }
+    }
+    update_chip_pill_target(refs, active_filter);
 
-        let is_media_playing = self.media_player.is_playing;
-        let media_pos = self.media_player.position;
-        let media_dur = self.media_player.duration;
+    // Clear existing cards
+    while let Some(child) = refs.cards_box.first_child() {
+        refs.cards_box.remove(&child);
+    }
+    let mut new_cards = Vec::with_capacity(st.items.len());
 
-        let mut inner_track = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(Theme::CARD_GAP))
-            .ml(px(-self.scroll_x));
+    if st.items.is_empty() {
+        let empty = Label::new(Some("No matching clipboard items"));
+        empty.add_css_class("empty-state");
+        empty.set_hexpand(true);
+        empty.set_vexpand(true);
+        empty.set_halign(Align::Center);
+        empty.set_valign(Align::Center);
+        refs.cards_box.append(&empty);
+    } else {
+        for (idx, item) in st.items.iter().enumerate() {
+            let is_selected = idx == st.selected_index;
+            let quick_paste_num = if idx < 9 { Some(idx + 1) } else { None };
+            let scroll_line = st.text_scroll_lines.get(&item.hash).copied().unwrap_or(0);
+            let is_this_playing =
+                st.media_player.is_playing && st.media_player.current_item_hash.as_deref() == Some(&item.hash);
 
-        for (actual_idx, item) in self.items.iter().enumerate() {
-            let is_selected = actual_idx == self.selected_index;
-            let quick_paste_num = if actual_idx < 9 {
-                Some(actual_idx + 1)
-            } else {
-                None
-            };
+            let state_paste = state.clone();
+            let refs_paste = refs.clone();
+            let on_select: Rc<dyn Fn()> = Rc::new(move || {
+                select_and_paste(&state_paste, &refs_paste, idx);
+            });
 
-            let is_this_playing = is_media_playing
-                && self.media_player.current_item_hash.as_deref() == Some(&item.hash);
+            let state_media = state.clone();
+            let refs_media = refs.clone();
+            let on_toggle_media: Rc<dyn Fn()> = Rc::new(move || {
+                toggle_media(&state_media, &refs_media, idx);
+            });
 
-            let text_scroll = self.text_scroll_lines.get(&item.hash).copied().unwrap_or(0);
-            let elapsed_secs = self.start_time.elapsed().as_secs_f32();
-            let card_el = CardView::new(
+            let card = build_card(CardParams {
                 item,
                 is_selected,
                 quick_paste_num,
-                actual_idx,
-                elapsed_secs,
-                is_this_playing,
-                self.media_player.is_paused,
-                media_pos,
-                media_dur,
-                text_scroll,
-            )
-            .render()
-            // LMB: Select & Paste (unless dragging scrollbar)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if this.was_dragging_scrollbar {
-                    this.was_dragging_scrollbar = false;
-                    return;
-                }
-                this.select_and_paste(actual_idx, window, cx);
-            }))
-            // LMB down on scrollbar track: initiate drag & seek
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                if let Some(item) = this.items.get(actual_idx) {
-                    if item.kind == ContentKind::Text || item.kind == ContentKind::Code || item.kind == ContentKind::Html {
-                        let card_x = 16.0 - this.scroll_x + (actual_idx as f32) * (Theme::CARD_WIDTH + Theme::CARD_GAP);
-                        let rel_x = f32::from(event.position.x) - card_x;
-                        let rel_y = f32::from(event.position.y);
-                        if rel_x >= 148.0 && rel_x <= 180.0 && rel_y >= 70.0 && rel_y <= 240.0 {
-                            let total_lines = crate::card::get_text_total_lines(item);
-                            if total_lines > 8 {
-                                let start_scroll_line = this.text_scroll_lines.get(&item.hash).copied().unwrap_or(0);
-                                this.scrollbar_drag = Some(ScrollbarDragState {
-                                    hash: item.hash.clone(),
-                                    total_lines,
-                                    drag_start_y: rel_y,
-                                    start_scroll_line,
-                                });
-                                this.was_dragging_scrollbar = true;
-                                cx.notify();
-                            }
-                        }
+                text_scroll_line: scroll_line,
+                is_playing: is_this_playing,
+                is_paused: st.media_player.is_paused,
+                media_pos: st.media_player.position,
+                media_dur: st.media_player.duration,
+                on_select,
+                on_toggle_media,
+            });
+            refs.cards_box.append(&card);
+            new_cards.push(card);
+        }
+    }
+    *refs.card_widgets.borrow_mut() = new_cards;
+    refs.rendered_selected.set(st.selected_index);
+
+    // Update smooth scroll target to keep selected card in view
+    let selected_idx = st.selected_index;
+    let total_items = st.items.len();
+    drop(st);
+
+    scroll_target_for_index(refs, selected_idx, total_items);
+
+    // Help & OpenWith overlays
+    let st = state.borrow();
+    refs.help_overlay.set_visible(st.mode == AppMode::Help);
+    refs.open_with_overlay.set_visible(st.mode == AppMode::OpenWith);
+
+    if st.mode == AppMode::OpenWith {
+        while let Some(child) = refs.open_with_list.first_child() {
+            refs.open_with_list.remove(&child);
+        }
+        for (idx, app) in st.open_with_apps.iter().enumerate() {
+            let row = Label::new(Some(&app.display_name));
+            row.add_css_class("open-with-item");
+            if idx == st.open_with_selected {
+                row.add_css_class("selected");
+            }
+            row.set_xalign(0.0);
+
+            let gesture = gtk4::GestureClick::new();
+            let state_click = state.clone();
+            let refs_click = refs.clone();
+            let desktop_id = app.desktop_id.clone();
+            gesture.connect_released(move |_, _, _, _| {
+                {
+                    let st = state_click.borrow();
+                    if let Some(item) = st.items.get(st.selected_index) {
+                        let _ = launcher::open_item_with_app(item, &desktop_id);
                     }
                 }
-            }))
-            // RMB: drag text scrollbar, scrub media, or toggle playback
-            .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                if let Some(item) = this.items.get(actual_idx) {
-                    let card_x = 16.0 - this.scroll_x + (actual_idx as f32) * (Theme::CARD_WIDTH + Theme::CARD_GAP);
-                    let rel_x = f32::from(event.position.x) - card_x;
-                    let rel_y = f32::from(event.position.y);
+                hide_window(&state_click, &refs_click);
+            });
+            row.add_controller(gesture);
+            refs.open_with_list.append(&row);
+        }
+    }
+}
 
-                    if item.kind == ContentKind::Text || item.kind == ContentKind::Code || item.kind == ContentKind::Html {
-                        if rel_x >= 148.0 && rel_x <= 180.0 && rel_y >= 70.0 && rel_y <= 240.0 {
-                            let total_lines = crate::card::get_text_total_lines(item);
-                            if total_lines > 8 {
-                                let start_scroll_line = this.text_scroll_lines.get(&item.hash).copied().unwrap_or(0);
-                                this.scrollbar_drag = Some(ScrollbarDragState {
-                                    hash: item.hash.clone(),
-                                    total_lines,
-                                    drag_start_y: rel_y,
-                                    start_scroll_line,
-                                });
-                                this.was_dragging_scrollbar = true;
-                                cx.notify();
-                            }
-                        }
-                    } else if item.kind == ContentKind::Audio || item.kind == ContentKind::Video {
-                        let is_on_progress = rel_y >= 195.0;
-                        if is_on_progress {
-                            this.media_scrub_drag = Some(actual_idx);
-                            let progress_rel_x = rel_x - 8.0;
-                            let pct = ((progress_rel_x / 164.0) as f64 * 100.0).clamp(0.0, 100.0);
-                            let is_this_item = this.media_player.current_item_hash.as_deref() == Some(&item.hash);
-                            if this.media_player.is_playing && is_this_item {
-                                this.media_player.seek_percent(pct);
-                            } else if let Some(path) = launcher::resolve_or_dump_item(item) {
-                                this.media_player.play_at(&path, item.hash.clone(), pct);
-                            }
-                            cx.notify();
-                        } else {
-                            this.toggle_media(actual_idx, cx);
-                        }
-                    }
-                }
-            }))
-            // MMB (Scroll wheel click): Open default XDG / Shift+MMB: Open With
-            .on_mouse_down(MouseButton::Middle, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                if event.modifiers.shift {
-                    this.open_with_menu(actual_idx, cx);
-                } else {
-                    this.open_xdg_default(actual_idx, cx);
-                }
-            }));
+fn show_window(state: &Rc<RefCell<UiState>>, refs: &Rc<UiRefs>) {
+    {
+        let mut st = state.borrow_mut();
+        st.mode = AppMode::Normal;
+        st.selected_index = 0;
+        st.search_query.clear();
+        st.suppress_search_signal = true;
+        refs.search_entry.set_text("");
+        st.suppress_search_signal = false;
+        st.refresh_items();
+    }
+    rebuild_ui(state, refs);
+    refs.target_scroll_x.set(0.0);
+    refs.scroll.hadjustment().set_value(0.0);
+    refs.window.present();
+    if let Some(surface) = refs.window.surface() {
+        surface.set_opaque_region(None);
+    }
+    refs.window.grab_focus();
+    fade_in_widget(&refs.root_box, 0.0, 120_000.0);
+    let refs_pill = refs.clone();
+    glib::idle_add_local_once(move || {
+        update_chip_pill_target(&refs_pill, FilterKind::All);
+    });
+}
 
-            inner_track = inner_track.child(card_el);
+fn hide_window(state: &Rc<RefCell<UiState>>, refs: &Rc<UiRefs>) {
+    {
+        let mut st = state.borrow_mut();
+        st.media_player.stop();
+        st.mode = AppMode::Normal;
+    }
+    refs.window.set_visible(false);
+}
+
+fn select_and_paste(state: &Rc<RefCell<UiState>>, refs: &Rc<UiRefs>, index: usize) {
+    let paste_info = {
+        let mut st = state.borrow_mut();
+        st.media_player.stop();
+        st.items.get(index).and_then(|item| item.id).map(|id| (id, st.on_paste.clone()))
+    };
+    if let Some((id, on_paste)) = paste_info {
+        info!("Selecting and pasting item #{}", id);
+        on_paste(id);
+    }
+    hide_window(state, refs);
+}
+
+fn toggle_media(state: &Rc<RefCell<UiState>>, refs: &Rc<UiRefs>, index: usize) {
+    {
+        let mut st = state.borrow_mut();
+        if let Some(item) = st.items.get(index).cloned() {
+            if item.kind == ContentKind::Audio || item.kind == ContentKind::Video {
+                if let Some(path) = launcher::resolve_or_dump_item(&item) {
+                    st.media_player.play(&path, item.hash);
+                }
+            }
+        }
+    }
+    rebuild_ui(state, refs);
+}
+
+fn set_filter(state: &Rc<RefCell<UiState>>, refs: &Rc<UiRefs>, filter: FilterKind) {
+    let changed = {
+        let mut st = state.borrow_mut();
+        if st.active_filter != filter {
+            st.active_filter = filter;
+            st.selected_index = 0;
+            st.refresh_items();
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        rebuild_ui(state, refs);
+        refs.target_scroll_x.set(0.0);
+        fade_in_widget(&refs.cards_box, 0.25, 110_000.0);
+    }
+}
+
+fn cycle_filter(state: &Rc<RefCell<UiState>>, refs: &Rc<UiRefs>, delta: isize) {
+    let next = {
+        let st = state.borrow();
+        let cur = FilterKind::ALL
+            .iter()
+            .position(|f| *f == st.active_filter)
+            .unwrap_or(0) as isize;
+        let total = FilterKind::ALL.len() as isize;
+        FilterKind::ALL[((cur + delta).rem_euclid(total)) as usize]
+    };
+    set_filter(state, refs, next);
+}
+
+fn build_help_overlay() -> GtkBox {
+    let backdrop = GtkBox::new(Orientation::Vertical, 0);
+    backdrop.add_css_class("overlay-backdrop");
+    backdrop.set_hexpand(true);
+    backdrop.set_vexpand(true);
+    backdrop.set_halign(Align::Fill);
+    backdrop.set_valign(Align::Fill);
+    backdrop.set_visible(false);
+
+    let panel = GtkBox::new(Orientation::Vertical, 6);
+    panel.add_css_class("overlay-panel");
+    panel.set_halign(Align::Center);
+    panel.set_valign(Align::Center);
+    panel.set_vexpand(true);
+
+    let title = Label::new(Some("Keyboard Shortcuts"));
+    title.add_css_class("overlay-title");
+    title.set_xalign(0.0);
+    panel.append(&title);
+
+    let lines = [
+        "h / l / Left / Right   Navigate cards   |  1-9  Quick paste",
+        "Tab / Shift+Tab / H/L  Cycle filters    |  / i  Search mode",
+        "Enter  Paste & hide    |  Space/p Play  |  s    Favorite",
+        "o      Open default    |  Shift+O With  |  x/d  Delete",
+        "J / K  Scroll text     |  Esc     Hide / Exit mode",
+    ];
+    for line in lines {
+        let lbl = Label::new(Some(line));
+        lbl.add_css_class("overlay-row");
+        lbl.set_xalign(0.0);
+        panel.append(&lbl);
+    }
+
+    backdrop.append(&panel);
+    backdrop
+}
+
+fn build_open_with_overlay() -> (GtkBox, GtkBox) {
+    let backdrop = GtkBox::new(Orientation::Vertical, 0);
+    backdrop.add_css_class("overlay-backdrop");
+    backdrop.set_hexpand(true);
+    backdrop.set_vexpand(true);
+    backdrop.set_visible(false);
+
+    let panel = GtkBox::new(Orientation::Vertical, 8);
+    panel.add_css_class("overlay-panel");
+    panel.set_halign(Align::Center);
+    panel.set_valign(Align::Center);
+    panel.set_vexpand(true);
+    panel.set_size_request(300, -1);
+
+    let title = Label::new(Some("Open With..."));
+    title.add_css_class("overlay-title");
+    title.set_xalign(0.0);
+    panel.append(&title);
+
+    let list = GtkBox::new(Orientation::Vertical, 4);
+    panel.append(&list);
+    backdrop.append(&panel);
+
+    (backdrop, list)
+}
+
+pub fn run_resident_ui(
+    config: AppConfig,
+    db: Arc<Mutex<Database>>,
+    event_rx: async_channel::Receiver<UiEvent>,
+    on_paste: Arc<dyn Fn(i64) + Send + Sync>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let app = Application::builder()
+        .application_id("com.koresent.kclip")
+        .build();
+
+    let start_hidden = config.app.start_hidden;
+    let event_rx_cell = RefCell::new(Some(event_rx));
+
+    app.connect_activate(move |app| {
+        if !app.windows().is_empty() {
+            return;
         }
 
-        div()
-            .id("cards-carousel")
-            .h(px(Theme::CARD_HEIGHT + 32.0))
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .px(px(16.0))
-            .overflow_hidden()
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
-                let delta = match event.delta {
-                    ScrollDelta::Pixels(d) => {
-                        let dx = f32::from(d.x);
-                        let dy = f32::from(d.y);
-                        if dx.abs() > dy.abs() {
-                            dx
-                        } else {
-                            dy
-                        }
-                    }
-                    ScrollDelta::Lines(d) => {
-                        if d.x.abs() > d.y.abs() {
-                            d.x * 25.0
-                        } else {
-                            d.y * 25.0
-                        }
-                    }
-                };
-
-                this.wheel_accumulator += delta;
-                let threshold = 35.0;
-                if this.wheel_accumulator >= threshold {
-                    this.wheel_accumulator = 0.0;
-                    this.scroll_right(cx);
-                } else if this.wheel_accumulator <= -threshold {
-                    this.wheel_accumulator = 0.0;
-                    this.scroll_left(cx);
-                }
-            }))
-            .child(inner_track)
-            .into_any_element()
-    }
-
-    fn render_help_overlay(&self, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .absolute()
-            .inset_0()
-            .bg(gpui::rgba(0x000000cc))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .p(px(20.0))
-            .child(
-                div()
-                    .w(px(520.0))
-                    .p(px(18.0))
-                    .rounded(px(16.0))
-                    .bg(gpui::rgba(0x18181ff8))
-                    .border_1()
-                    .border_color(gpui::rgba(0xffffff20))
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        svg()
-                                            .path("icons/logo.svg")
-                                            .size(px(20.0))
-                                    )
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_size(px(14.0))
-                                            .text_color(Theme::TEXT_PRIMARY)
-                                            .child("kclip - Controls & Shortcuts"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(Theme::TEXT_MUTED)
-                                    .child("Press ? or Esc to close"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(24.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.0))
-                                    .child(self.help_row("h / l / j / k", "Navigate cards"))
-                                    .child(self.help_row("Tab / S-Tab / H / L", "Cycle filter chips"))
-                                    .child(self.help_row("Alt + 1..9", "Jump to filter"))
-                                    .child(self.help_row("J / K", "Scroll text in card"))
-                                    .child(self.help_row("/ or i", "Search mode"))
-                                    .child(self.help_row("Enter", "Paste selected item")),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.0))
-                                    .child(self.help_row("Space / p", "Play / Pause media"))
-                                    .child(self.help_row("s", "Stop media playback"))
-                                    .child(self.help_row("[ / ]", "Seek -5s / +5s"))
-                                    .child(self.help_row("RMB Drag", "Seek progress / Scroll text"))
-                                    .child(self.help_row("o / SCM", "Open file (xdg-open)"))
-                                    .child(self.help_row("O / Shift+SCM", "Open With... custom app"))
-                                    .child(self.help_row("x / d", "Delete from history")),
-                            ),
-                    ),
-            )
-    }
-
-    fn render_open_with_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list_col = div().flex().flex_col().gap(px(4.0));
-
-        for (idx, app) in self.open_with_apps.iter().enumerate() {
-            let is_sel = idx == self.open_with_selected;
-            let bg = if is_sel { gpui::rgba(0x0a84ffff) } else { gpui::rgba(0xffffff10) };
-            let text_color = if is_sel { gpui::rgba(0xffffffff) } else { Theme::TEXT_PRIMARY };
-            let app_id = app.desktop_id.clone();
-
-            list_col = list_col.child(
-                div()
-                    .id(ElementId::NamedInteger("app-choice".into(), idx as u64))
-                    .cursor_pointer()
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .rounded(px(8.0))
-                    .bg(bg)
-                    .hover(move |s| if !is_sel { s.bg(gpui::rgba(0xffffff20)) } else { s })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(item) = this.items.get(this.selected_index) {
-                            let _ = launcher::open_item_with_app(item, &app_id);
-                        }
-                        this.mode = AppMode::Normal;
-                        cx.quit();
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .font_weight(if is_sel { FontWeight::BOLD } else { FontWeight::NORMAL })
-                            .text_color(text_color)
-                            .child(app.display_name.clone()),
-                    ),
+        if let Some(display) = gdk::Display::default() {
+            let provider = CssProvider::new();
+            provider.load_from_string(STYLE_CSS);
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
             );
         }
 
-        div()
-            .absolute()
-            .inset_0()
-            .bg(gpui::rgba(0x000000cc))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .p(px(20.0))
-            .child(
-                div()
-                    .w(px(340.0))
-                    .p(px(16.0))
-                    .rounded(px(14.0))
-                    .bg(gpui::rgba(0x1a1a22fa))
-                    .border_1()
-                    .border_color(gpui::rgba(0xffffff20))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_size(px(13.0))
-                                    .text_color(Theme::TEXT_PRIMARY)
-                                    .child("Open with application..."),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(Theme::TEXT_MUTED)
-                                    .child("Esc to cancel"),
-                            ),
-                    )
-                    .child(list_col),
-            )
-    }
+        let window = ApplicationWindow::builder()
+            .application(app)
+            .title("kclip")
+            .default_width(Theme::WINDOW_WIDTH)
+            .default_height(Theme::WINDOW_HEIGHT)
+            .resizable(false)
+            .decorated(false)
+            .build();
+        window.add_css_class("kclip-window");
 
-    fn help_row(&self, key: &'static str, desc: &'static str) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .bg(gpui::rgba(0xffffff15))
-                    .border_1()
-                    .border_color(gpui::rgba(0xffffff25))
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(Theme::TEXT_PRIMARY)
-                    .child(key),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(Theme::TEXT_SECONDARY)
-                    .child(desc),
-            )
-    }
-}
-
-impl Render for KclipAppView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Ensure focus is retained on window for instantaneous keyboard control
-        window.focus(&self.focus_handle);
-
-        // Animate carousel scroll
-        let diff = self.target_scroll_x - self.scroll_x;
-        if diff.abs() > 0.5 {
-            self.scroll_x += diff * 0.28;
-            window.request_animation_frame();
-        } else {
-            self.scroll_x = self.target_scroll_x;
-        }
-
-        // Animate filter chips pill
-        let (target_pill_x, target_pill_w) = get_chip_layout(self.active_filter);
-        let diff_pill_x = target_pill_x - self.chip_pill_x;
-        let diff_pill_w = target_pill_w - self.chip_pill_w;
-        if diff_pill_x.abs() > 0.5 || diff_pill_w.abs() > 0.5 {
-            self.chip_pill_x += diff_pill_x * 0.28;
-            self.chip_pill_w += diff_pill_w * 0.28;
-            window.request_animation_frame();
-        } else {
-            self.chip_pill_x = target_pill_x;
-            self.chip_pill_w = target_pill_w;
-        }
-
-        if self.media_player.is_playing {
-            if self.media_scrub_drag.is_none() {
-                self.media_player.update_status();
+        // Configure native Wayland layer-shell top layer (so compositor blur applies)
+        window.init_layer_shell();
+        window.set_layer(Layer::Top);
+        window.set_namespace(Some("kclip"));
+        window.set_keyboard_mode(KeyboardMode::Exclusive);
+        window.connect_realize(|w| {
+            if let Some(surface) = w.surface() {
+                surface.set_opaque_region(None);
             }
-            window.request_animation_frame();
+        });
+
+        let overlay = Overlay::new();
+        let root_box = GtkBox::new(Orientation::Vertical, 0);
+        root_box.add_css_class("kclip-root");
+        root_box.set_size_request(Theme::WINDOW_WIDTH, Theme::WINDOW_HEIGHT);
+
+        let top_bar = build_top_bar();
+        root_box.append(&top_bar.root);
+
+        let scroll = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Automatic)
+            .vscrollbar_policy(PolicyType::Never)
+            .overlay_scrolling(true)
+            .vexpand(false)
+            .hexpand(true)
+            .build();
+        scroll.set_size_request(Theme::WINDOW_WIDTH, Theme::WINDOW_HEIGHT - Theme::TOP_BAR_HEIGHT);
+        scroll.add_css_class("carousel-scroll");
+
+        let cards_box = GtkBox::new(Orientation::Horizontal, Theme::CARD_GAP);
+        cards_box.add_css_class("carousel-box");
+        cards_box.set_valign(Align::Center);
+        scroll.set_child(Some(&cards_box));
+        root_box.append(&scroll);
+
+        let help_overlay = build_help_overlay();
+        let (open_with_overlay, open_with_list) = build_open_with_overlay();
+
+        overlay.set_child(Some(&root_box));
+        overlay.add_overlay(&help_overlay);
+        overlay.add_overlay(&open_with_overlay);
+        window.set_child(Some(&overlay));
+
+        let mut initial_state = UiState {
+            db: db.clone(),
+            on_paste: on_paste.clone(),
+            search_query: String::new(),
+            active_filter: FilterKind::All,
+            selected_index: 0,
+            text_scroll_lines: HashMap::new(),
+            items: Vec::new(),
+            mode: AppMode::Normal,
+            media_player: MediaPlayer::new(),
+            open_with_apps: Vec::new(),
+            open_with_selected: 0,
+            dirty: false,
+            suppress_search_signal: false,
+        };
+        initial_state.refresh_items();
+
+        let state = Rc::new(RefCell::new(initial_state));
+        let refs = Rc::new(UiRefs {
+            window: window.clone(),
+            root_box: root_box.clone(),
+            search_box: top_bar.search_box,
+            search_entry: top_bar.search_entry,
+            caret_area: top_bar.caret_area,
+            caret_glide: Cell::new(CaretGlide {
+                prev_x: 4.0,
+                cur_x: 4.0,
+                start_us: 0,
+            }),
+            chips_box: top_bar.chips_box,
+            chip_fixed: top_bar.chip_fixed,
+            chip_pill: top_bar.chip_pill,
+            chip_pill_anim: Cell::new(ChipPillAnim {
+                cur_x: 0.0,
+                cur_w: 34.0,
+                target_x: 0.0,
+                target_w: 34.0,
+                height: 22.0,
+                initialized: false,
+            }),
+            chip_buttons: top_bar.chip_buttons,
+            scroll: scroll.clone(),
+            cards_box,
+            card_widgets: RefCell::new(Vec::new()),
+            target_scroll_x: Cell::new(0.0),
+            rendered_selected: Cell::new(0),
+            help_overlay,
+            open_with_overlay,
+            open_with_list,
+        });
+
+        // Click search box to enter Search mode
+        {
+            let click_search = GestureClick::new();
+            let state_click = state.clone();
+            let refs_click = refs.clone();
+            click_search.connect_released(move |_, _, _, _| {
+                state_click.borrow_mut().mode = AppMode::Search;
+                update_selection_only(&state_click, &refs_click);
+                refs_click.search_entry.grab_focus();
+                trigger_caret_glide(&refs_click);
+            });
+            refs.search_box.add_controller(click_search);
         }
 
-        if self.mode == AppMode::Search || self.scrollbar_drag.is_some() || self.media_scrub_drag.is_some() {
-            window.request_animation_frame();
+        // Cursor-glide smear caret renderer (matches cursor_glide.glsl)
+        {
+            let state_draw = state.clone();
+            let refs_draw = refs.clone();
+            refs.caret_area.set_draw_func(move |_, cr, _w, h| {
+                if state_draw.borrow().mode != AppMode::Search {
+                    return;
+                }
+                let glide = refs_draw.caret_glide.get();
+                let now = glib::monotonic_time();
+                let t = ((now - glide.start_us).max(0) as f64 / 150_000.0).clamp(0.0, 1.0);
+
+                let caret_w = 2.5_f64;
+                let caret_h = 15.0_f64;
+                let top = ((h as f64) - caret_h) * 0.5;
+                let r = 1.25_f64;
+
+                let (left, right, alpha) = if t >= 1.0 || (glide.cur_x - glide.prev_x).abs() < 0.5 {
+                    (glide.cur_x, glide.cur_x + caret_w, 0.95)
+                } else {
+                    let t_lead = 1.0 - (1.0 - t).powi(4);
+                    let t_trail_raw = t.powf(2.2);
+                    let t_trail = t_lead + (t_trail_raw - t_lead) * 0.85;
+                    let lead_x = glide.prev_x + (glide.cur_x - glide.prev_x) * t_lead;
+                    let trail_x = glide.prev_x + (glide.cur_x - glide.prev_x) * t_trail;
+                    let l = lead_x.min(trail_x);
+                    let r_edge = lead_x.max(trail_x) + caret_w;
+                    (l, r_edge, 0.85)
+                };
+
+                let width = (right - left).max(caret_w);
+                // Gruvbox cursor color #d4be98
+                cr.set_source_rgba(0.831, 0.745, 0.596, alpha);
+                let pi = std::f64::consts::PI;
+                let rad = r.min(width * 0.5).min(caret_h * 0.5);
+                cr.new_sub_path();
+                cr.arc(left + width - rad, top + rad, rad, -pi / 2.0, 0.0);
+                cr.arc(left + width - rad, top + caret_h - rad, rad, 0.0, pi / 2.0);
+                cr.arc(left + rad, top + caret_h - rad, rad, pi / 2.0, pi);
+                cr.arc(left + rad, top + rad, rad, pi, 1.5 * pi);
+                cr.close_path();
+                let _ = cr.fill();
+            });
         }
 
-        let mut root = div()
-            .key_context("KclipApp")
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::handle_key_down))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if let Some(drag) = &this.scrollbar_drag {
-                    this.was_dragging_scrollbar = true;
-                    let current_y = f32::from(event.position.y);
-                    let dy = current_y - drag.drag_start_y;
-                    let max_scroll = drag.total_lines.saturating_sub(8) as f32;
-                    if max_scroll > 0.0 {
-                        let delta_lines = dy * (max_scroll / 130.0);
-                        let target = (drag.start_scroll_line as f32 + delta_lines)
-                            .round()
-                            .clamp(0.0, max_scroll) as usize;
-                        this.text_scroll_lines.insert(drag.hash.clone(), target);
-                        cx.notify();
+        // Smooth mouse-wheel horizontal scrolling + 120Hz frame-clock interpolation (scroll + chip pill + caret)
+        {
+            let scroll_ctrl = EventControllerScroll::new(EventControllerScrollFlags::BOTH_AXES);
+            let refs_wheel = refs.clone();
+            scroll_ctrl.connect_scroll(move |_, dx, dy| {
+                let adj = refs_wheel.scroll.hadjustment();
+                let max_scroll = (adj.upper() - adj.page_size()).max(0.0);
+                let delta = if dx.abs() > dy.abs() { dx } else { dy };
+                let next = (refs_wheel.target_scroll_x.get() + delta * 95.0).clamp(0.0, max_scroll);
+                refs_wheel.target_scroll_x.set(next);
+                glib::Propagation::Stop
+            });
+            scroll.add_controller(scroll_ctrl);
+
+            let state_tick = state.clone();
+            let refs_tick = refs.clone();
+            let last_us = Cell::new(None::<i64>);
+            scroll.add_tick_callback(move |_, clock| {
+                let now = clock.frame_time();
+                let dt = match last_us.get() {
+                    Some(prev) => ((now - prev).max(1) as f64 / 1_000_000.0).min(0.05),
+                    None => 0.016,
+                };
+                last_us.set(Some(now));
+
+                // 1. Carousel smooth scroll
+                let adj = refs_tick.scroll.hadjustment();
+                let max_scroll = (adj.upper() - adj.page_size()).max(0.0);
+                let target = refs_tick.target_scroll_x.get().clamp(0.0, max_scroll);
+                let cur = adj.value();
+                let diff = target - cur;
+                if diff.abs() > 0.35 {
+                    let alpha = 1.0 - (-18.0 * dt).exp();
+                    adj.set_value(cur + diff * alpha);
+                } else if diff.abs() > 0.0 {
+                    adj.set_value(target);
+                }
+
+                // 2. Category pill glide
+                let mut pill = refs_tick.chip_pill_anim.get();
+                if pill.initialized {
+                    let dx = pill.target_x - pill.cur_x;
+                    let dw = pill.target_w - pill.cur_w;
+                    if dx.abs() > 0.2 || dw.abs() > 0.2 {
+                        let alpha = 1.0 - (-20.0 * dt).exp();
+                        pill.cur_x += dx * alpha;
+                        pill.cur_w += dw * alpha;
+                        refs_tick.chip_pill_anim.set(pill);
+                        refs_tick.chip_fixed.move_(&refs_tick.chip_pill, pill.cur_x, 0.0);
+                        refs_tick.chip_pill.set_size_request(
+                            pill.cur_w.round() as i32,
+                            pill.height.round() as i32,
+                        );
                     }
-                } else if let Some(media_idx) = this.media_scrub_drag {
-                    let card_x = 16.0 - this.scroll_x + (media_idx as f32) * (Theme::CARD_WIDTH + Theme::CARD_GAP);
-                    let rel_x = f32::from(event.position.x) - card_x - 8.0;
-                    let pct = ((rel_x / 164.0) as f64 * 100.0).clamp(0.0, 100.0);
-                    this.media_player.seek_percent(pct);
-                    cx.notify();
                 }
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                if this.scrollbar_drag.is_some() || this.media_scrub_drag.is_some() {
-                    this.scrollbar_drag = None;
-                    this.media_scrub_drag = None;
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(MouseButton::Right, cx.listener(|this, event: &MouseUpEvent, _, cx| {
-                if let Some(media_idx) = this.media_scrub_drag.take() {
-                    let card_x = 16.0 - this.scroll_x + (media_idx as f32) * (Theme::CARD_WIDTH + Theme::CARD_GAP);
-                    let rel_x = f32::from(event.position.x) - card_x - 8.0;
-                    let pct = ((rel_x / 164.0) as f64 * 100.0).clamp(0.0, 100.0);
-                    this.media_player.seek_percent(pct);
-                    cx.notify();
-                }
-                if this.scrollbar_drag.is_some() {
-                    this.scrollbar_drag = None;
-                    cx.notify();
-                }
-            }))
-            .size_full()
-            .relative()
-            .flex()
-            .flex_col()
-            .bg(Theme::WINDOW_BG)
-            .child(self.render_top_bar(cx))
-            .child(self.render_carousel(cx));
 
-        if self.mode == AppMode::Help {
-            root = root.child(self.render_help_overlay(cx));
-        } else if self.mode == AppMode::OpenWith {
-            root = root.child(self.render_open_with_overlay(cx));
+                // 3. Cursor-glide redraw while animating
+                if state_tick.borrow().mode == AppMode::Search {
+                    let glide = refs_tick.caret_glide.get();
+                    if glib::monotonic_time() - glide.start_us <= 180_000 {
+                        refs_tick.caret_area.queue_draw();
+                    }
+                }
+
+                glib::ControlFlow::Continue
+            });
         }
 
-        root
+        // Search entry change handler (debounced 60ms so typing stays 120Hz smooth)
+        {
+            let state_search = state.clone();
+            let refs_search = refs.clone();
+            let debounce_id: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+            refs.search_entry.connect_changed(move |entry| {
+                trigger_caret_glide(&refs_search);
+                if state_search.borrow().suppress_search_signal {
+                    return;
+                }
+                let query = entry.text().to_string();
+                if let Some(id) = debounce_id.borrow_mut().take() {
+                    id.remove();
+                }
+                let state_deb = state_search.clone();
+                let refs_deb = refs_search.clone();
+                let debounce_ref = debounce_id.clone();
+                let delay = if query.is_empty() { 15 } else { 60 };
+                let id = glib::timeout_add_local_once(Duration::from_millis(delay), move || {
+                    *debounce_ref.borrow_mut() = None;
+                    {
+                        let mut st = state_deb.borrow_mut();
+                        st.search_query = query;
+                        st.selected_index = 0;
+                        st.refresh_items();
+                    }
+                    rebuild_ui(&state_deb, &refs_deb);
+                });
+                *debounce_id.borrow_mut() = Some(id);
+            });
+            let refs_pos = refs.clone();
+            refs.search_entry.connect_notify_local(Some("cursor-position"), move |_, _| {
+                trigger_caret_glide(&refs_pos);
+            });
+        }
+
+        // Filter chip click handlers
+        for (kind, btn) in &refs.chip_buttons {
+            let state_chip = state.clone();
+            let refs_chip = refs.clone();
+            let kind = *kind;
+            btn.connect_clicked(move |_| {
+                set_filter(&state_chip, &refs_chip, kind);
+            });
+        }
+
+/// Maps physical XKB evdev keycodes (layout-independent) to canonical US-QWERTY
+/// keysyms so vim/launcher hotkeys work in Russian or any other active layout.
+fn normalize_hotkey(keyval: gdk::Key, keycode: u32, shift: bool) -> gdk::Key {
+    match keycode {
+        10 => gdk::Key::_1,
+        11 => gdk::Key::_2,
+        12 => gdk::Key::_3,
+        13 => gdk::Key::_4,
+        14 => gdk::Key::_5,
+        15 => {
+            if shift {
+                gdk::Key::asciicircum
+            } else {
+                gdk::Key::_6
+            }
+        }
+        16 => gdk::Key::_7,
+        17 => gdk::Key::_8,
+        18 => gdk::Key::_9,
+        19 => gdk::Key::_0,
+        25 => gdk::Key::w,
+        31 => gdk::Key::i,
+        32 => {
+            if shift {
+                gdk::Key::O
+            } else {
+                gdk::Key::o
+            }
+        }
+        33 => gdk::Key::p,
+        39 => gdk::Key::s,
+        40 => gdk::Key::d,
+        43 => {
+            if shift {
+                gdk::Key::H
+            } else {
+                gdk::Key::h
+            }
+        }
+        44 => {
+            if shift {
+                gdk::Key::J
+            } else {
+                gdk::Key::j
+            }
+        }
+        45 => {
+            if shift {
+                gdk::Key::K
+            } else {
+                gdk::Key::k
+            }
+        }
+        46 => {
+            if shift {
+                gdk::Key::L
+            } else {
+                gdk::Key::l
+            }
+        }
+        53 => gdk::Key::x,
+        56 => gdk::Key::b,
+        61 => {
+            if shift {
+                gdk::Key::question
+            } else {
+                gdk::Key::slash
+            }
+        }
+        _ => keyval,
     }
 }
 
-pub fn launch_ui(config: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
-    let data_dir = config
-        .storage
-        .db_path
-        .as_ref()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .or_else(AppConfig::default_data_dir)
-        .unwrap_or_else(|| PathBuf::from("/tmp/kclip-data"));
+        // Keyboard controller
+        let key_ctrl = EventControllerKey::new();
+        key_ctrl.set_propagation_phase(PropagationPhase::Capture);
+        {
+            let state_key = state.clone();
+            let refs_key = refs.clone();
+            key_ctrl.connect_key_pressed(move |_, keyval, keycode, modifiers| {
+                let mode = state_key.borrow().mode;
+                let shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
+                let alt = modifiers.contains(gdk::ModifierType::ALT_MASK);
+                let ctrl = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
+                let hotkey = normalize_hotkey(keyval, keycode, shift);
 
-    let db_path = config
-        .storage
-        .db_path
-        .clone()
-        .unwrap_or_else(|| data_dir.join("kclip.db"));
-    let blobs_dir = data_dir.join("blobs");
-    let socket_path = resolve_socket_path(config.app.socket_path.as_ref());
+                match mode {
+                    AppMode::Help => {
+                        state_key.borrow_mut().mode = AppMode::Normal;
+                        update_selection_only(&state_key, &refs_key);
+                        return glib::Propagation::Stop;
+                    }
+                    AppMode::OpenWith => match hotkey {
+                        gdk::Key::Escape => {
+                            state_key.borrow_mut().mode = AppMode::Normal;
+                            rebuild_ui(&state_key, &refs_key);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::j | gdk::Key::Down => {
+                            {
+                                let mut st = state_key.borrow_mut();
+                                if !st.open_with_apps.is_empty() {
+                                    st.open_with_selected =
+                                        (st.open_with_selected + 1) % st.open_with_apps.len();
+                                }
+                            }
+                            rebuild_ui(&state_key, &refs_key);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::k | gdk::Key::Up => {
+                            {
+                                let mut st = state_key.borrow_mut();
+                                if !st.open_with_apps.is_empty() {
+                                    st.open_with_selected = if st.open_with_selected == 0 {
+                                        st.open_with_apps.len() - 1
+                                    } else {
+                                        st.open_with_selected - 1
+                                    };
+                                }
+                            }
+                            rebuild_ui(&state_key, &refs_key);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::Return | gdk::Key::KP_Enter => {
+                            {
+                                let st = state_key.borrow();
+                                if let Some(app) = st.open_with_apps.get(st.open_with_selected) {
+                                    if let Some(item) = st.items.get(st.selected_index) {
+                                        let _ = launcher::open_item_with_app(item, &app.desktop_id);
+                                    }
+                                }
+                            }
+                            hide_window(&state_key, &refs_key);
+                            return glib::Propagation::Stop;
+                        }
+                        _ => return glib::Propagation::Stop,
+                    },
+                    AppMode::Search => match keyval {
+                        gdk::Key::Escape => {
+                            state_key.borrow_mut().mode = AppMode::Normal;
+                            refs_key.window.grab_focus();
+                            update_selection_only(&state_key, &refs_key);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::Return | gdk::Key::KP_Enter => {
+                            let idx = state_key.borrow().selected_index;
+                            if !state_key.borrow().items.is_empty() {
+                                select_and_paste(&state_key, &refs_key, idx);
+                            }
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::Tab => {
+                            cycle_filter(&state_key, &refs_key, if shift { -1 } else { 1 });
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::ISO_Left_Tab => {
+                            cycle_filter(&state_key, &refs_key, -1);
+                            return glib::Propagation::Stop;
+                        }
+                        _ => return glib::Propagation::Proceed,
+                    },
+                    AppMode::Normal => match hotkey {
+                        gdk::Key::Escape => {
+                            hide_window(&state_key, &refs_key);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::Return | gdk::Key::KP_Enter => {
+                            let idx = state_key.borrow().selected_index;
+                            if !state_key.borrow().items.is_empty() {
+                                select_and_paste(&state_key, &refs_key, idx);
+                            }
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::h | gdk::Key::Left => {
+                            {
+                                let mut st = state_key.borrow_mut();
+                                if st.selected_index > 0 {
+                                    st.selected_index -= 1;
+                                }
+                            }
+                            update_selection_only(&state_key, &refs_key);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::l | gdk::Key::Right => {
+                            {
+                                let mut st = state_key.borrow_mut();
+                                if st.selected_index + 1 < st.items.len() {
+                                    st.selected_index += 1;
+                                }
+                            }
+                            update_selection_only(&state_key, &refs_key);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::j | gdk::Key::Down => {
+                            {
+                                let mut st = state_key.borrow_mut();
+                                if st.selected_index + 1 < st.items.len() {
+                                    st.selected_index += 1;
+                                }
+                            }
+                            update_selection_only(&state_key, &refs_key);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::k | gdk::Key::Up => {
+                            {
+                                let mut st = state_key.borrow_mut();
+                                if st.selected_index > 0 {
+                                    st.selected_index -= 1;
+                                }
+                            }
+                            update_selection_only(&state_key, &refs_key);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::_0 | gdk::Key::asciicircum => {
+                            state_key.borrow_mut().selected_index = 0;
+                            update_selection_only(&state_key, &refs_key);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::w => {
+                            {
+                                let mut st = state_key.borrow_mut();
+                                let max_idx = st.items.len().saturating_sub(1);
+                                st.selected_index = (st.selected_index + 4).min(max_idx);
+                            }
+                            update_selection_only(&state_key, &refs_key);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::b => {
+                            {
+                                let mut st = state_key.borrow_mut();
+                                st.selected_index = st.selected_index.saturating_sub(4);
+                            }
+                            update_selection_only(&state_key, &refs_key);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::slash | gdk::Key::i => {
+                            state_key.borrow_mut().mode = AppMode::Search;
+                            update_selection_only(&state_key, &refs_key);
+                            refs_key.search_entry.grab_focus();
+                            trigger_caret_glide(&refs_key);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::question => {
+                            state_key.borrow_mut().mode = AppMode::Help;
+                            update_selection_only(&state_key, &refs_key);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::space | gdk::Key::p => {
+                            let idx = state_key.borrow().selected_index;
+                            toggle_media(&state_key, &refs_key, idx);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::s => {
+                            {
+                                let mut st = state_key.borrow_mut();
+                                if let Some(item) = st.items.get(st.selected_index).cloned() {
+                                    if let Some(id) = item.id {
+                                        if let Ok(db) = st.db.lock() {
+                                            let _ = db.toggle_favorite(id);
+                                        }
+                                        st.refresh_items();
+                                    }
+                                }
+                            }
+                            rebuild_ui(&state_key, &refs_key);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::o if !shift => {
+                            {
+                                let st = state_key.borrow();
+                                if let Some(item) = st.items.get(st.selected_index) {
+                                    let _ = launcher::open_item_default(item);
+                                }
+                            }
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::O if shift => {
+                            {
+                                let mut st = state_key.borrow_mut();
+                                if let Some(item) = st.items.get(st.selected_index).cloned() {
+                                    st.open_with_apps = launcher::get_registered_apps(&item);
+                                    st.open_with_selected = 0;
+                                    st.mode = AppMode::OpenWith;
+                                }
+                            }
+                            rebuild_ui(&state_key, &refs_key);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::x | gdk::Key::d => {
+                            {
+                                let mut st = state_key.borrow_mut();
+                                if let Some(item) = st.items.get(st.selected_index).cloned() {
+                                    if let Some(id) = item.id {
+                                        if let Ok(mut db) = st.db.lock() {
+                                            let _ = db.delete_item(id);
+                                        }
+                                        st.refresh_items();
+                                    }
+                                }
+                            }
+                            rebuild_ui(&state_key, &refs_key);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::Tab => {
+                            cycle_filter(&state_key, &refs_key, if shift { -1 } else { 1 });
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::ISO_Left_Tab => {
+                            cycle_filter(&state_key, &refs_key, -1);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::H => {
+                            cycle_filter(&state_key, &refs_key, -1);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::L => {
+                            cycle_filter(&state_key, &refs_key, 1);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::J => {
+                            {
+                                let mut st = state_key.borrow_mut();
+                                if let Some(hash) =
+                                    st.items.get(st.selected_index).map(|i| i.hash.clone())
+                                {
+                                    let entry = st.text_scroll_lines.entry(hash).or_insert(0);
+                                    *entry = entry.saturating_add(3);
+                                }
+                            }
+                            rebuild_ui(&state_key, &refs_key);
+                            return glib::Propagation::Stop;
+                        }
+                        gdk::Key::K => {
+                            {
+                                let mut st = state_key.borrow_mut();
+                                if let Some(hash) =
+                                    st.items.get(st.selected_index).map(|i| i.hash.clone())
+                                {
+                                    let entry = st.text_scroll_lines.entry(hash).or_insert(0);
+                                    *entry = entry.saturating_sub(3);
+                                }
+                            }
+                            rebuild_ui(&state_key, &refs_key);
+                            return glib::Propagation::Stop;
+                        }
+                        _ if !ctrl => {
+                            if let Some(ch) = hotkey.to_unicode() {
+                                if ('1'..='9').contains(&ch) {
+                                    let digit = (ch as usize) - ('0' as usize);
+                                    if alt {
+                                        if digit <= FilterKind::ALL.len() {
+                                            set_filter(
+                                                &state_key,
+                                                &refs_key,
+                                                FilterKind::ALL[digit - 1],
+                                            );
+                                        }
+                                        return glib::Propagation::Stop;
+                                    } else if digit - 1 < state_key.borrow().items.len() {
+                                        select_and_paste(&state_key, &refs_key, digit - 1);
+                                        return glib::Propagation::Stop;
+                                    }
+                                }
+                            }
+                            glib::Propagation::Stop
+                        }
+                        _ => glib::Propagation::Stop,
+                    },
+                }
+            });
+        }
+        window.add_controller(key_ctrl);
 
-    let blob_store = BlobStore::new(&blobs_dir)?;
-    let db = Arc::new(Mutex::new(Database::open(&db_path, blob_store)?));
+        // Media progress polling only when playing & visible
+        {
+            let state_timer = state.clone();
+            let refs_timer = refs.clone();
+            glib::timeout_add_local(Duration::from_millis(250), move || {
+                let updated = {
+                    let mut st = state_timer.borrow_mut();
+                    if refs_timer.window.is_visible() && st.media_player.is_playing {
+                        st.media_player.update_status();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if updated {
+                    rebuild_ui(&state_timer, &refs_timer);
+                }
+                glib::ControlFlow::Continue
+            });
+        }
 
-    let app = gpui::Application::new().with_assets(KclipAssetSource);
+        // Async IPC & capture event listener
+        if let Some(rx) = event_rx_cell.borrow_mut().take() {
+            let app_clone = app.clone();
+            let state_ev = state.clone();
+            let refs_ev = refs.clone();
+            glib::MainContext::default().spawn_local(async move {
+                while let Ok(ev) = rx.recv().await {
+                    match ev {
+                        UiEvent::Toggle => {
+                            if refs_ev.window.is_visible() {
+                                hide_window(&state_ev, &refs_ev);
+                            } else {
+                                show_window(&state_ev, &refs_ev);
+                            }
+                        }
+                        UiEvent::Show => {
+                            if !refs_ev.window.is_visible() {
+                                show_window(&state_ev, &refs_ev);
+                            }
+                        }
+                        UiEvent::Hide => {
+                            if refs_ev.window.is_visible() {
+                                hide_window(&state_ev, &refs_ev);
+                            }
+                        }
+                        UiEvent::HistoryUpdated => {
+                            if refs_ev.window.is_visible() {
+                                state_ev.borrow_mut().refresh_items();
+                                rebuild_ui(&state_ev, &refs_ev);
+                            } else {
+                                state_ev.borrow_mut().dirty = true;
+                            }
+                        }
+                        UiEvent::Quit => {
+                            state_ev.borrow_mut().media_player.stop();
+                            refs_ev.window.close();
+                            app_clone.quit();
+                            break;
+                        }
+                    }
+                }
+            });
+        }
 
-    app.run(move |cx: &mut App| {
-        let window_options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin: Point::new(px(0.0), px(0.0)),
-                size: Size {
-                    width: px(840.0),
-                    height: px(Theme::TOP_BAR_HEIGHT + Theme::CARD_HEIGHT + 32.0),
-                },
-            })),
-            titlebar: None,
-            focus: true,
-            show: true,
-            kind: WindowKind::Normal,
-            is_movable: true,
-            is_resizable: false,
-            is_minimizable: false,
-            display_id: None,
-            window_background: WindowBackgroundAppearance::Transparent,
-            app_id: Some("kclip".to_string()),
-            window_min_size: Some(Size {
-                width: px(600.0),
-                height: px(280.0),
-            }),
-            ..Default::default()
-        };
-
-        let db_clone = db.clone();
-        let socket_clone = socket_path.clone();
-
-        let _window = cx.open_window(window_options, move |_window, cx| {
-            cx.new(|cx| KclipAppView::new(db_clone, socket_clone, cx))
-        });
+        rebuild_ui(&state, &refs);
+        if start_hidden {
+            window.set_visible(false);
+        } else {
+            window.present();
+        }
     });
 
+    let _hold = app.hold();
+    let empty_args: [&str; 0] = [];
+    app.run_with_args(&empty_args);
     Ok(())
 }

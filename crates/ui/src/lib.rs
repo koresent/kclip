@@ -6,7 +6,7 @@ pub mod player;
 pub mod theme;
 pub mod top_bar;
 
-pub use app::launch_ui;
+pub use app::{run_resident_ui, UiEvent};
 
 #[cfg(test)]
 mod tests;

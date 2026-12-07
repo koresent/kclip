@@ -427,6 +427,14 @@ impl Database {
         Ok(count as usize)
     }
 
+    pub fn toggle_favorite(&self, id: i64) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE clipboard_items SET is_favorite = 1 - is_favorite WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
     fn load_representations(
         &self,
         item_id: i64,

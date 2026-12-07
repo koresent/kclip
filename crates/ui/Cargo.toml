@@ -10,13 +10,11 @@ app-core.workspace = true
 content.workspace = true
 kclip-config.workspace = true
 storage.workspace = true
-kclip-ipc.workspace = true
-processors.workspace = true
 tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-image.workspace = true
-url.workspace = true
 directories.workspace = true
+async-channel.workspace = true
 
-gpui = "0.2.2"
+gtk4 = { version = "0.11", features = ["v4_12"] }
+gtk4-layer-shell = "0.9"
