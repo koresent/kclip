@@ -39,7 +39,9 @@ jobs:
             libxcb-shape0-dev \
             libxcb-xfixes0-dev \
             libasound2-dev \
-            libssl-dev
+            libssl-dev \
+            libgtk-4-dev \
+            libgtk4-layer-shell-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
